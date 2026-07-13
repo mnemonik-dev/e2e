@@ -10,11 +10,12 @@
  *   5. Call mnemonic_sign_memory (participate) without payment → expect 402.
  *   6. Sign an EIP-3009 authorization with the test payer key.
  *   7. Retry mnemonic_sign_memory with X-Payment → gate passes.
- *   8. Assert payee USDC balance increased and a receipt is attached.
+ *   8. COSE_Sign1 the returned canonical CBOR with the owner Ed25519 key and
+ *      POST to /api/sign-callback (synthetic anchors for e2e speed).
+ *   9. Assert on-chain payee balance increased and recall returns the memory.
  *
- * The actual COSE sign-callback and on-chain Arweave/Solana anchoring are
- * intentionally left for the next wave; this test validates that the payment
- * gate, quote, settlement, and receipt plumbing work.
+ * Live Arweave/Solana anchoring is intentionally substituted with synthetic
+ * local ids (MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR=1) so the test can run offline.
  */
 import { readFileSync, writeFileSync, chmodSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -26,6 +27,9 @@ import crypto, { generateKeyPairSync } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { createPublicClient, createWalletClient, defineChain, http, type Hex } from "viem";
 import { privateKeyToAccount } from "viem/accounts";
+import { ed25519 } from "@noble/curves/ed25519";
+import bs58 from "bs58";
+import cbor from "cbor";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = join(__dirname, "..", "..");
@@ -43,8 +47,6 @@ const PAYER_KEY =
 const FACILITATOR_KEY =
   "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a" as Hex;
 const PAYEE = "0x90F79bf6EB2c4f870365E785982E1f101E93b906" as Hex;
-
-const OWNER_PUBKEY = "E2ETestOwner11111111111111111111111111111111";
 
 interface DeployResult {
   usdc_address: Hex;
@@ -165,13 +167,13 @@ function generateReceiptKey(path: string): void {
   chmodSync(path, 0o600);
 }
 
-function mintTestJwt(secret: Buffer): string {
+function mintTestJwt(secret: Buffer, sub: string): string {
   const now = Math.floor(Date.now() / 1000);
   return jwt.sign(
     {
       iss: "mcp.mnemonik.xyz",
       aud: "mcp",
-      sub: OWNER_PUBKEY,
+      sub,
       iat: now,
       exp: now + 3600,
       jti: crypto.randomUUID(),
@@ -233,7 +235,10 @@ function startUniversalPaywall(deploy: DeployResult): ChildProcess {
   );
 }
 
-function startMcp(deploy: DeployResult): { proc: ChildProcess; jwtSecret: Buffer; refreshSalt: string } {
+function startMcp(
+  deploy: DeployResult,
+  ownerPubkey: string
+): { proc: ChildProcess; jwtSecret: Buffer; refreshSalt: string } {
   const jwtSecret = Buffer.from(crypto.randomUUID() + crypto.randomUUID());
   const refreshSalt = Buffer.from(crypto.randomUUID() + crypto.randomUUID()).toString("base64");
 
@@ -243,7 +248,7 @@ function startMcp(deploy: DeployResult): { proc: ChildProcess; jwtSecret: Buffer
     MCP_HTTP_PORT: String(MCP_PORT),
     STORAGE_MODE: "full",
     PAYMENT_MODE: "x402",
-    TREASURY_PUBKEY: OWNER_PUBKEY,
+    TREASURY_PUBKEY: ownerPubkey,
     SIGN_MEMORY_COST_MICRO_USDC: "1000",
     UNIVERSAL_PAYWALL_URL: `http://127.0.0.1:${UP_PORT}`,
     UNIVERSAL_PAYWALL_API_KEY: "k",
@@ -255,6 +260,10 @@ function startMcp(deploy: DeployResult): { proc: ChildProcess; jwtSecret: Buffer
     MCP_JWT_SECRET: jwtSecret.toString("base64"),
     MCP_REFRESH_SALT: refreshSalt,
     DATABASE_PATH: join(tmpDir, "attestations.db"),
+    // Force the deferred-sign callback to use synthetic local ids so the e2e
+    // test can complete the full write → recall loop without a live Arweave +
+    // Solana stack. Production browser flows still anchor for real.
+    MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR: "1",
   };
 
   const proc = run(
@@ -288,6 +297,48 @@ async function callMcp(
     json = text;
   }
   return { status: res.status, json };
+}
+
+async function signCallback(
+  correlationId: string,
+  coseB64: string,
+  signerPubkey: string
+): Promise<{ status: number; json: unknown }> {
+  const res = await fetch(`http://127.0.0.1:${MCP_PORT}/api/sign-callback`, {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      correlation_id: correlationId,
+      cose_signed_bytes: coseB64,
+      signer_pubkey: signerPubkey,
+    }),
+  });
+  const text = await res.text();
+  let json: unknown;
+  try {
+    json = JSON.parse(text);
+  } catch {
+    json = text;
+  }
+  return { status: res.status, json };
+}
+
+function signCose(canonicalCbor: Buffer, privateKey: Uint8Array, publicKey: Uint8Array): Buffer {
+  const protectedHeader = new Map<number, unknown>([
+    [1, -8], // alg: EdDSA
+    [3, "application/cbor"], // content_type
+  ]);
+  const protectedBytes = cbor.encode(protectedHeader);
+  const kid = Buffer.from(bs58.encode(publicKey));
+  const unprotectedHeader = new Map<number, unknown>([[4, kid]]);
+
+  // Sig_structure per RFC 9052 §4.4
+  const sigStructure = ["Signature1", protectedBytes, Buffer.alloc(0), canonicalCbor];
+  const tbs = cbor.encode(sigStructure);
+  const signature = ed25519.sign(tbs, privateKey);
+
+  const coseSign1 = [protectedBytes, unprotectedHeader, canonicalCbor, Buffer.from(signature)];
+  return cbor.encode(coseSign1);
 }
 
 async function signEip3009Authorization(
@@ -397,13 +448,21 @@ async function main(): Promise<void> {
 
     // 4. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
     console.log("Starting mnemonic-mcp...");
-    const mcp = startMcp(deploy);
+
+    // Owner identity: generate an Ed25519 keypair. The base58 pubkey is used
+    // as the JWT sub and as the COSE signer kid / signer_pubkey.
+    const ownerPrivateKey = ed25519.utils.randomPrivateKey();
+    const ownerPublicKey = ed25519.getPublicKey(ownerPrivateKey);
+    const ownerPubkey = bs58.encode(ownerPublicKey);
+    console.log("owner pubkey:", ownerPubkey);
+
+    const mcp = startMcp(deploy, ownerPubkey);
     await waitForPort(MCP_PORT, 180000);
 
     // 5. First sign_memory call should be payment-required.
     const jwtSecret = mcp.jwtSecret;
     ok(jwtSecret.length >= 32, "jwt secret not set");
-    const jwt = mintTestJwt(jwtSecret);
+    const jwt = mintTestJwt(jwtSecret, ownerPubkey);
 
     const content = "universal-paywall-e2e";
     const operationId = crypto.randomUUID();
@@ -452,8 +511,27 @@ async function main(): Promise<void> {
     ok(second.status === 200, `expected 200 after payment, got ${second.status}`);
     const secondContentText = (second.json as any)?.result?.content?.[0]?.text as string | undefined;
     ok(secondContentText, "missing content text after payment gate");
-    const secondPayload = JSON.parse(secondContentText) as { correlation_id?: string; receipt?: unknown };
+    const secondPayload = JSON.parse(secondContentText) as {
+      correlation_id?: string;
+      canonical_cbor_b64?: string;
+      receipt?: unknown;
+    };
     ok(secondPayload?.correlation_id, "missing correlation_id after payment gate");
+    ok(secondPayload?.canonical_cbor_b64, "missing canonical_cbor_b64");
+
+    // 7b. Complete the deferred signing: COSE_Sign1 the canonical CBOR and
+    // POST to /api/sign-callback. This persists the memory so recall can find
+    // it. We force synthetic anchors via MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR so
+    // the test does not require live Arweave + Solana infrastructure.
+    const canonicalCbor = Buffer.from(secondPayload.canonical_cbor_b64, "base64");
+    const coseBytes = signCose(canonicalCbor, ownerPrivateKey, ownerPublicKey);
+    const coseB64 = coseBytes.toString("base64");
+
+    const callback = await signCallback(secondPayload.correlation_id, coseB64, ownerPubkey);
+    console.log("sign-callback response:", callback.status, JSON.stringify(callback.json, null, 2));
+    ok(callback.status === 200, `expected 200 from sign-callback, got ${callback.status}`);
+    const callbackStatus = (callback.json as any)?.status as string | undefined;
+    ok(callbackStatus === "ok", `expected status ok, got ${callbackStatus}`);
 
     // 8. Assert on-chain payee balance increased.
     const publicClient = createPublicClient({ chain, transport: http(RPC) });
@@ -475,7 +553,7 @@ async function main(): Promise<void> {
     ok(payeeBalance >= BigInt(data.amount), `payee balance ${payeeBalance} < ${data.amount}`);
     console.log("payee balance:", payeeBalance.toString());
 
-    // 9. Recall the memory (local-mode fallback so we don't need COSE/WASM yet).
+    // 9. Recall the memory and assert it is returned.
     const recall = await callMcp(jwt, {
       jsonrpc: "2.0",
       id: 3,
@@ -487,8 +565,14 @@ async function main(): Promise<void> {
     });
     console.log("recall response:", recall.status, JSON.stringify(recall.json, null, 2));
     ok(recall.status === 200, `recall failed: ${recall.status}`);
+    const recallText = (recall.json as any)?.result?.content?.[0]?.text as string | undefined;
+    ok(recallText, "missing recall content text");
+    const recallPayload = JSON.parse(recallText) as { results?: { content?: string }[] };
+    ok(recallPayload.results && recallPayload.results.length > 0, "recall returned no results");
+    const recalledContent = recallPayload.results[0]?.content;
+    ok(recalledContent === content, `recalled content mismatch: ${recalledContent}`);
 
-    console.log("\nE2E PASS: quote → EIP-3009 sign → settle → gate pass → balance + recall");
+    console.log("\nE2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback → recall");
   } finally {
     for (const p of procs) {
       try {

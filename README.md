@@ -12,9 +12,10 @@ This package orchestrates a full smoke test of the exact x402 payment rail betwe
 6. Signs an EIP-3009 `TransferWithAuthorization` with the test payer key.
 7. Retries the same call with `X-Payment` and settles the exact payment on-chain.
 8. Verifies the payee USDC balance increased.
-9. Calls `mnemonic_recall` to confirm the memory surface is reachable.
+9. Generates an Ed25519 owner keypair, builds a COSE_Sign1 envelope over the returned canonical CBOR, and POSTs it to `/api/sign-callback`.
+10. Calls `mnemonic_recall` and asserts the memory is returned in the results.
 
-The actual COSE sign-callback and Arweave/Solana anchoring are intentionally left for the next wave; this milestone validates the payment gate, quote, settlement, and receipt plumbing.
+Live Arweave/Solana anchoring is substituted with synthetic `local:` ids (via `MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR=1`) so the full write → sign → recall loop can run offline and in CI. Production browser flows still anchor for real.
 
 ## Prerequisites
 
