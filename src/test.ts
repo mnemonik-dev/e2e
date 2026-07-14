@@ -25,11 +25,12 @@ import { spawn, type ChildProcess } from "node:child_process";
 import { setTimeout as sleep } from "node:timers/promises";
 import crypto, { generateKeyPairSync } from "node:crypto";
 import jwt from "jsonwebtoken";
-import { createPublicClient, createWalletClient, defineChain, http, type Hex } from "viem";
-import { privateKeyToAccount } from "viem/accounts";
+import { createPublicClient, defineChain, http, type Hex } from "viem";
 import { ed25519 } from "@noble/curves/ed25519";
 import bs58 from "bs58";
 import cbor from "cbor";
+import { chromium, type Browser, type Page } from "playwright";
+import { startApprovalServer, type ApprovalServerConfig } from "./approval-server.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = join(__dirname, "..", "..");
@@ -76,6 +77,9 @@ const chain = defineChain({
 
 const procs: ChildProcess[] = [];
 let tmpDir: string;
+let approvalServer: { close: () => void; url: string } | undefined;
+let browser: Browser | undefined;
+let page: Page | undefined;
 
 function fail(msg: string): never {
   console.error("FAIL:", msg);
@@ -341,9 +345,7 @@ function signCose(canonicalCbor: Buffer, privateKey: Uint8Array, publicKey: Uint
   return cbor.encode(coseSign1);
 }
 
-async function signEip3009Authorization(
-  quote: UpQuote
-): Promise<{
+async function pollAuthorization(operationId: string, timeoutMs = 30000): Promise<{
   signature: Hex;
   authorization: {
     from: Hex;
@@ -354,61 +356,30 @@ async function signEip3009Authorization(
     nonce: Hex;
   };
 }> {
-  const account = privateKeyToAccount(PAYER_KEY);
-  const wallet = createWalletClient({ account, chain, transport: http(RPC) });
-
-  const value = BigInt(quote.amount);
-  const now = BigInt(Math.floor(Date.now() / 1000));
-  const validAfter = now - 60n;
-  const validBefore = now + 300n;
-  const nonce = `0x${crypto.randomBytes(32).toString("hex")}` as Hex;
-
-  const domain = {
-    name: "USD Coin",
-    version: "2",
-    chainId: CHAIN_ID,
-    verifyingContract: quote.asset,
-  };
-
-  const types = {
-    TransferWithAuthorization: [
-      { name: "from", type: "address" },
-      { name: "to", type: "address" },
-      { name: "value", type: "uint256" },
-      { name: "validAfter", type: "uint256" },
-      { name: "validBefore", type: "uint256" },
-      { name: "nonce", type: "bytes32" },
-    ],
-  };
-
-  const message = {
-    from: account.address,
-    to: quote.pay_to,
-    value,
-    validAfter,
-    validBefore,
-    nonce,
-  };
-
-  const signature = await wallet.signTypedData({
-    account: account.address,
-    domain,
-    types,
-    primaryType: "TransferWithAuthorization",
-    message,
-  });
-
-  return {
-    signature,
-    authorization: {
-      from: account.address,
-      to: quote.pay_to,
-      value: value.toString(),
-      validAfter: validAfter.toString(),
-      validBefore: validBefore.toString(),
-      nonce,
-    },
-  };
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    const res = await fetch(`http://127.0.0.1:9999/api/authorization?operation_id=${encodeURIComponent(operationId)}`);
+    if (res.ok) {
+      const data = await res.json() as {
+        scheme: string;
+        payer_wallet: Hex;
+        authorization: {
+          signature: Hex;
+          authorization: {
+            from: Hex;
+            to: Hex;
+            value: string;
+            validAfter: string;
+            validBefore: string;
+            nonce: Hex;
+          };
+        };
+      };
+      return data.authorization;
+    }
+    await sleep(200);
+  }
+  fail(`authorization not available for ${operationId} within ${timeoutMs}ms`);
 }
 
 async function main(): Promise<void> {
@@ -445,6 +416,21 @@ async function main(): Promise<void> {
     console.log("Starting up-session-facilitator...");
     startUniversalPaywall(deploy);
     await waitForPort(UP_PORT);
+
+    // 3b. Start the browser approval page server.
+    console.log("Starting browser approval server...");
+    const approvalConfig: ApprovalServerConfig = {
+      port: 9999,
+      facilitatorUrl: `http://127.0.0.1:${UP_PORT}`,
+      facilitatorApiKey: "k",
+      rpcUrl: RPC,
+      chainId: CHAIN_ID,
+      payerKey: PAYER_KEY,
+      eip712Name: "USD Coin",
+      eip712Version: "2",
+    };
+    approvalServer = startApprovalServer(approvalConfig);
+    await waitForPort(9999);
 
     // 4. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
     console.log("Starting mnemonic-mcp...");
@@ -483,9 +469,29 @@ async function main(): Promise<void> {
     ok(data.operation_id === operationId, "operation_id mismatch in quote");
     ok(data.scheme === "exact", `expected scheme exact, got ${data.scheme}`);
 
-    // 6. Sign EIP-3009 authorization.
-    const auth = await signEip3009Authorization(data);
-    console.log("signed authorization:", auth);
+    // 6. Browser approval: open the approval_url in a headless browser, click
+    // the approve button, and wait for the page to report success. The page
+    // signs the EIP-3009 authorization in-browser and submits it to the
+    // approval server's /api/submit endpoint.
+    console.log("Launching browser for approval_url:", data.approval_url);
+    browser = await chromium.launch({ headless: true });
+    page = await browser.newPage();
+    page.on("console", (msg) => console.log(`[browser:${msg.type()}]`, msg.text()));
+    page.on("pageerror", (err) => console.error("[browser:error]", err.message));
+    await page.goto(data.approval_url, { waitUntil: "networkidle" });
+    await page.click("#approve-btn");
+    try {
+      await page.waitForSelector("#status.ok", { timeout: 30000 });
+    } catch (e) {
+      await page.screenshot({ path: join(tmpDir, "approval-error.png") });
+      console.error("approval page screenshot:", join(tmpDir, "approval-error.png"));
+      throw e;
+    }
+    console.log("Browser approval completed");
+
+    // 6b. Retrieve the signed authorization from the approval server.
+    const auth = await pollAuthorization(operationId);
+    console.log("retrieved authorization:", auth);
 
     // 7. Retry with X-Payment header.
     const xPayment = JSON.stringify({
@@ -574,6 +580,21 @@ async function main(): Promise<void> {
 
     console.log("\nE2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback → recall");
   } finally {
+    try {
+      await page?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      await browser?.close();
+    } catch {
+      // ignore
+    }
+    try {
+      approvalServer?.close();
+    } catch {
+      // ignore
+    }
     for (const p of procs) {
       try {
         p.kill("SIGTERM");
