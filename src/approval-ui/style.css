@@ -1,3 +1,4 @@
+/* TODO(extract-approval-ui): move this stylesheet into @universal-paywall/approval-ui when the package is created. */
 body {
   font-family: system-ui, -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
   max-width: 480px;

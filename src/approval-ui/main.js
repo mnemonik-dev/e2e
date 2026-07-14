@@ -13,6 +13,10 @@ import {
  * Uses the user's injected MetaMask wallet (window.ethereum) to sign an
  * EIP-3009 TransferWithAuthorization, then submits the signed authorization
  * back to the approval server for settlement.
+ *
+ * TODO(extract-approval-ui): move this module into @universal-paywall/approval-ui
+ * when the package is created. The signing logic should remain framework-agnostic
+ * vanilla JS so it can be wrapped by React/Vue/Svelte consumers later.
  */
 
 const UI = {

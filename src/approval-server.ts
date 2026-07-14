@@ -5,6 +5,11 @@
  * the facilitator API key never reaches the browser. The UI signs an EIP-3009
  * TransferWithAuthorization via the user's injected MetaMask wallet and submits
  * the signed authorization back to this server for settlement.
+ *
+ * TODO(extract-approval-ui): the static UI serving below should move into
+ * @universal-paywall/approval-ui. This server should then import and mount the
+ * package's built artifact (or consume it as a dependency) instead of reading
+ * from ../dist/approval-ui.
  */
 import express, { type Request, type Response } from "express";
 import { join, dirname } from "node:path";

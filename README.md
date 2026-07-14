@@ -256,6 +256,12 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 
 ---
 
+## Future extraction
+
+The approval UI (`src/approval-ui/`) and its Vite config are intentionally self-contained so they can later move into a dedicated `@universal-paywall/approval-ui` package. Source files contain `TODO(extract-approval-ui)` markers describing the move. Until that package exists, the e2e workspace builds the UI into `dist/approval-ui/` and the approval server serves it directly.
+
+---
+
 ## CI notes
 
 - Use `npm test` (mock mode) for CI. It is fully headless, has no extension dependency, and runs in a few seconds once the Rust artifact is cached.
