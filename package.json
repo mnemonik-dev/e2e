@@ -3,7 +3,10 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "test": "tsx src/test.ts",
+    "build:ui": "vite build",
+    "prepare-metamask-cache": "node scripts/prepare-metamask-cache.js",
+    "test": "E2E_MOCK_METAMASK=1 npm run build:ui && E2E_MOCK_METAMASK=1 tsx src/test.ts",
+    "test:real-metamask": "TEST_WORKER_INDEX=0 TEST_PARALLEL_INDEX=0 npm run build:ui && TEST_WORKER_INDEX=0 TEST_PARALLEL_INDEX=0 tsx src/test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
@@ -20,8 +23,10 @@
     "viem": "^2.55.1"
   },
   "devDependencies": {
+    "@tenkeylabs/dappwright": "^2.13.4",
     "@types/node": "^20.0.0",
     "tsx": "^4.7.0",
-    "typescript": "^5.4.0"
+    "typescript": "^5.4.0",
+    "vite": "^8.1.4"
   }
 }

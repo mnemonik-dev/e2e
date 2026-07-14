@@ -8,7 +8,8 @@
  *   4. Build and start the Mnemonic MCP server with PAYMENT_MODE=x402
  *      routed through Universal Paywall.
  *   5. Call mnemonic_sign_memory (participate) without payment → expect 402.
- *   6. Sign an EIP-3009 authorization with the test payer key.
+ *   6. Open the returned approval_url in a browser and sign an EIP-3009
+ *      TransferWithAuthorization via MetaMask (real extension or mock provider).
  *   7. Retry mnemonic_sign_memory with X-Payment → gate passes.
  *   8. COSE_Sign1 the returned canonical CBOR with the owner Ed25519 key and
  *      POST to /api/sign-callback (synthetic anchors for e2e speed).
@@ -29,7 +30,8 @@ import { createPublicClient, defineChain, http, type Hex } from "viem";
 import { ed25519 } from "@noble/curves/ed25519";
 import bs58 from "bs58";
 import cbor from "cbor";
-import { chromium, type Browser, type Page } from "playwright";
+import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
+import { bootstrap, getWallet, MetaMaskWallet, type Dappwright } from "@tenkeylabs/dappwright";
 import { startApprovalServer, type ApprovalServerConfig } from "./approval-server.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
@@ -78,8 +80,9 @@ const chain = defineChain({
 const procs: ChildProcess[] = [];
 let tmpDir: string;
 let approvalServer: { close: () => void; url: string } | undefined;
-let browser: Browser | undefined;
+let browser: Browser | BrowserContext | undefined;
 let page: Page | undefined;
+let metamaskWallet: Dappwright | undefined;
 
 function fail(msg: string): never {
   console.error("FAIL:", msg);
@@ -382,6 +385,66 @@ async function pollAuthorization(operationId: string, timeoutMs = 30000): Promis
   fail(`authorization not available for ${operationId} within ${timeoutMs}ms`);
 }
 
+function mockMetaMaskInitScript(payerAddress: Hex): string {
+  return `
+    window.ethereum = {
+      isMetaMask: true,
+      _selectedAddress: ${JSON.stringify(payerAddress)},
+      request: async ({ method, params }) => {
+        const addr = window.ethereum._selectedAddress;
+        switch (method) {
+          case 'eth_requestAccounts':
+          case 'eth_accounts':
+            return [addr];
+          case 'eth_chainId':
+            return '0x' + (31337).toString(16);
+          case 'wallet_switchEthereumChain':
+          case 'wallet_addEthereumChain':
+            return null;
+          case 'eth_signTypedData_v4': {
+            const typedData = JSON.parse(params[1]);
+            const res = await fetch('/api/mock-sign', {
+              method: 'POST',
+              headers: { 'Content-Type': 'application/json' },
+              body: JSON.stringify({ typedData }),
+            });
+            if (!res.ok) {
+              const err = await res.text();
+              throw new Error('mock sign failed: ' + err);
+            }
+            const { signature } = await res.json();
+            return signature;
+          }
+          default:
+            throw new Error('unsupported mock method: ' + method);
+        }
+      },
+    };
+  `;
+}
+
+async function launchBrowserWithMetaMask(): Promise<{
+  browser: BrowserContext;
+  page: Page;
+  wallet: Dappwright;
+}> {
+  const [wallet, _, context] = await bootstrap("", {
+    wallet: "metamask",
+    version: MetaMaskWallet.recommendedVersion,
+    seed: "test test test test test test test test test test test junk",
+    password: "TestPassword123!",
+    headless: false,
+  });
+
+  // The seed phrase derives anvil account #1 (the payer) as the second
+  // MetaMask account. Switch to it so signatures come from the address
+  // expected by the operation binding.
+  await wallet.switchAccount("Account 2");
+
+  const page = await context.newPage();
+  return { browser: context, page, wallet };
+}
+
 async function main(): Promise<void> {
   // Make sure a previous crashed run does not occupy our ports.
   killStaleE2EProcesses();
@@ -419,15 +482,14 @@ async function main(): Promise<void> {
 
     // 3b. Start the browser approval page server.
     console.log("Starting browser approval server...");
+    const useMockMetaMask = process.env.E2E_MOCK_METAMASK === "1";
+    console.log("E2E mock MetaMask:", useMockMetaMask);
+
     const approvalConfig: ApprovalServerConfig = {
       port: 9999,
       facilitatorUrl: `http://127.0.0.1:${UP_PORT}`,
       facilitatorApiKey: "k",
-      rpcUrl: RPC,
-      chainId: CHAIN_ID,
-      payerKey: PAYER_KEY,
-      eip712Name: "USD Coin",
-      eip712Version: "2",
+      ...(useMockMetaMask ? { mockSignerKey: PAYER_KEY } : {}),
     };
     approvalServer = startApprovalServer(approvalConfig);
     await waitForPort(9999);
@@ -474,12 +536,27 @@ async function main(): Promise<void> {
     // signs the EIP-3009 authorization in-browser and submits it to the
     // approval server's /api/submit endpoint.
     console.log("Launching browser for approval_url:", data.approval_url);
-    browser = await chromium.launch({ headless: true });
-    page = await browser.newPage();
-    page.on("console", (msg) => console.log(`[browser:${msg.type()}]`, msg.text()));
-    page.on("pageerror", (err) => console.error("[browser:error]", err.message));
+    if (useMockMetaMask) {
+      browser = await chromium.launch({ headless: true });
+      page = await browser.newPage();
+      page.on("console", (msg) => console.log(`[browser:${msg.type()}]`, msg.text()));
+      page.on("pageerror", (err) => console.error("[browser:error]", err.message));
+      await page.addInitScript(mockMetaMaskInitScript(deploy.payer_address));
+    } else {
+      const mm = await launchBrowserWithMetaMask();
+      browser = mm.browser;
+      page = mm.page;
+      metamaskWallet = mm.wallet;
+      page.on("console", (msg) => console.log(`[browser:${msg.type()}]`, msg.text()));
+      page.on("pageerror", (err) => console.error("[browser:error]", err.message));
+    }
+
     await page.goto(data.approval_url, { waitUntil: "networkidle" });
     await page.click("#approve-btn");
+    if (!useMockMetaMask && metamaskWallet) {
+      console.log("Confirming MetaMask signature...");
+      await metamaskWallet.sign();
+    }
     try {
       await page.waitForSelector("#status.ok", { timeout: 30000 });
     } catch (e) {
