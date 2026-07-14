@@ -2,21 +2,19 @@
  * End-to-end smoke test for Universal Paywall × Mnemonic paid anchoring.
  *
  * This milestone proves the exact x402 payment rail end-to-end:
- *   1. Start a local anvil chain.
+ *   1. Start a local anvil EVM chain.
  *   2. Deploy MockUsdcEip3009 + SessionStakeVaultFactory.
- *   3. Start the Universal Paywall synchronous session server.
- *   4. Build and start the Mnemonic MCP server with PAYMENT_MODE=x402
- *      routed through Universal Paywall.
- *   5. Call mnemonic_sign_memory (participate) without payment → expect 402.
- *   6. Open the returned approval_url in a browser and sign an EIP-3009
+ *   3. Start local solana-test-validator + arlocal for real anchoring.
+ *   4. Start the Universal Paywall synchronous session server.
+ *   5. Build and start the Mnemonic MCP server with PAYMENT_MODE=x402
+ *      routed through Universal Paywall, serving the approval UI itself.
+ *   6. Call mnemonic_sign_memory (participate) without payment → expect 402.
+ *   7. Open the returned approval_url on the MCP server and sign an EIP-3009
  *      TransferWithAuthorization via MetaMask (real extension or mock provider).
- *   7. Retry mnemonic_sign_memory with X-Payment → gate passes.
- *   8. COSE_Sign1 the returned canonical CBOR with the owner Ed25519 key and
- *      POST to /api/sign-callback (synthetic anchors for e2e speed).
- *   9. Assert on-chain payee balance increased and recall returns the memory.
- *
- * Live Arweave/Solana anchoring is intentionally substituted with synthetic
- * local ids (MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR=1) so the test can run offline.
+ *   8. Retry mnemonic_sign_memory with X-Payment → gate passes.
+ *   9. COSE_Sign1 the returned canonical CBOR with the owner Ed25519 key and
+ *      POST to /api/sign-callback (real local anchoring).
+ *  10. Assert on-chain payee balance increased and recall returns the memory.
  */
 import { readFileSync, writeFileSync, chmodSync, mkdtempSync } from "node:fs";
 import { tmpdir } from "node:os";
@@ -32,16 +30,18 @@ import bs58 from "bs58";
 import cbor from "cbor";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { bootstrap, getWallet, MetaMaskWallet, type Dappwright } from "@tenkeylabs/dappwright";
-import { startApprovalServer, type ApprovalServerConfig } from "./approval-server.js";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = join(__dirname, "..", "..");
 const UNIVERSAL_PAYWALL = join(WORKSPACE, "universal-paywall");
+const APPROVAL_UI = join(UNIVERSAL_PAYWALL, "packages", "approval-ui");
 const MONOREPO = join(WORKSPACE, "monorepo");
 
 const ANVIL_PORT = 8545;
 const UP_PORT = 8403;
 const MCP_PORT = 3000;
+const SOLANA_RPC_PORT = 8899;
+const ARWEAVE_PORT = 1984;
 const RPC = `http://127.0.0.1:${ANVIL_PORT}`;
 const CHAIN_ID = 31337;
 
@@ -50,6 +50,13 @@ const PAYER_KEY =
 const FACILITATOR_KEY =
   "0x5de4111afa1a4b94908f83103eb1f1706367c2e68ca870fc3fb9a804cdab365a" as Hex;
 const PAYEE = "0x90F79bf6EB2c4f870365E785982E1f101E93b906" as Hex;
+
+const chain = defineChain({
+  id: CHAIN_ID,
+  name: "anvil",
+  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
+  rpcUrls: { default: { http: [RPC] } },
+});
 
 interface DeployResult {
   usdc_address: Hex;
@@ -70,16 +77,8 @@ interface UpQuote {
   binding_digest: Hex;
 }
 
-const chain = defineChain({
-  id: CHAIN_ID,
-  name: "anvil",
-  nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
-  rpcUrls: { default: { http: [RPC] } },
-});
-
 const procs: ChildProcess[] = [];
 let tmpDir: string;
-let approvalServer: { close: () => void; url: string } | undefined;
 let browser: Browser | BrowserContext | undefined;
 let page: Page | undefined;
 let metamaskWallet: Dappwright | undefined;
@@ -94,7 +93,7 @@ function ok(cond: unknown, msg: string): asserts cond {
 }
 
 function killStaleE2EProcesses(): void {
-  for (const proc of ["anvil", "mnemonic-mcp"]) {
+  for (const proc of ["anvil", "mnemonic-mcp", "solana-test-validator"]) {
     try {
       spawn("pkill", ["-x", proc], { stdio: "ignore" });
     } catch {
@@ -103,6 +102,11 @@ function killStaleE2EProcesses(): void {
   }
   try {
     spawn("pkill", ["-f", "session-cli.js"], { stdio: "ignore" });
+  } catch {
+    // ignore
+  }
+  try {
+    spawn("pkill", ["-f", "arlocal"], { stdio: "ignore" });
   } catch {
     // ignore
   }
@@ -138,6 +142,34 @@ async function waitForPort(port: number, timeoutMs = 30000): Promise<void> {
     await sleep(200);
   }
   fail(`port ${port} did not become healthy in ${timeoutMs}ms`);
+}
+
+async function waitForSolanaValidator(timeoutMs = 30000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${SOLANA_RPC_PORT}/health`);
+      if (res.ok) return;
+    } catch {
+      // not ready
+    }
+    await sleep(200);
+  }
+  fail(`solana-test-validator did not become healthy in ${timeoutMs}ms`);
+}
+
+async function waitForArlocal(timeoutMs = 30000): Promise<void> {
+  const deadline = Date.now() + timeoutMs;
+  while (Date.now() < deadline) {
+    try {
+      const res = await fetch(`http://127.0.0.1:${ARWEAVE_PORT}/info`);
+      if (res.ok) return;
+    } catch {
+      // not ready
+    }
+    await sleep(200);
+  }
+  fail(`arlocal did not become healthy in ${timeoutMs}ms`);
 }
 
 async function deployContracts(): Promise<DeployResult> {
@@ -192,7 +224,6 @@ function mintTestJwt(secret: Buffer, sub: string): string {
 
 async function startAnvil(): Promise<void> {
   run("anvil", ["--chain-id", String(CHAIN_ID), "--port", String(ANVIL_PORT)]);
-  // Wait until anvil responds to an RPC call (health endpoint is just RPC).
   const deadline = Date.now() + 30000;
   while (Date.now() < deadline) {
     try {
@@ -208,6 +239,26 @@ async function startAnvil(): Promise<void> {
     await sleep(200);
   }
   fail("anvil did not start");
+}
+
+function startLocalAnchors(): void {
+  console.log("Starting local anchor nodes (solana-test-validator + arlocal)...");
+  run("solana-test-validator", [
+    "--reset",
+    "--rpc-port",
+    String(SOLANA_RPC_PORT),
+    "--ledger",
+    join(tmpDir, "solana-ledger"),
+  ]);
+  run("npx", ["arlocal", String(ARWEAVE_PORT)]);
+}
+
+async function buildApprovalUi(): Promise<void> {
+  console.log("Building @universal-paywall/approval-ui...");
+  const proc = run("npm", ["run", "build"], process.env, APPROVAL_UI);
+  await new Promise<void>((resolve, reject) => {
+    proc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`approval-ui build ${code}`))));
+  });
 }
 
 function startUniversalPaywall(deploy: DeployResult): ChildProcess {
@@ -242,9 +293,52 @@ function startUniversalPaywall(deploy: DeployResult): ChildProcess {
   );
 }
 
+async function cargoBuildMcp(mockMetaMask: boolean): Promise<void> {
+  const features = mockMetaMask ? "local-embed,approval-mock-signer" : "local-embed";
+  const proc = run(
+    "cargo",
+    ["build", "--release", "-p", "mnemonic-mcp", "--features", features],
+    process.env,
+    MONOREPO
+  );
+  await new Promise<void>((resolve, reject) => {
+    proc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`cargo build ${code}`))));
+  });
+}
+
+async function airdropToMcpIdentity(configDir: string): Promise<void> {
+  console.log("Airdropping SOL to MCP identity...");
+  const proc = run(
+    join(MONOREPO, "target", "release", "mnemonic-mcp"),
+    ["identity"],
+    { ...process.env, MNEMONIC_CONFIG_DIR: configDir },
+    MONOREPO
+  );
+  let pubkey = "";
+  proc.stdout?.on("data", (d) => (pubkey += d));
+  await new Promise<void>((resolve, reject) => {
+    proc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`identity command ${code}`))));
+  });
+  pubkey = pubkey.trim();
+  ok(pubkey.length > 0, "failed to resolve MCP identity pubkey");
+  console.log("MCP identity pubkey:", pubkey);
+
+  const airdrop = run(
+    "solana",
+    ["airdrop", "2", pubkey, "--url", `http://127.0.0.1:${SOLANA_RPC_PORT}`],
+    process.env,
+    MONOREPO
+  );
+  await new Promise<void>((resolve, reject) => {
+    airdrop.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`solana airdrop ${code}`))));
+  });
+}
+
 function startMcp(
   deploy: DeployResult,
-  ownerPubkey: string
+  ownerPubkey: string,
+  configDir: string,
+  mockMetaMask: boolean
 ): { proc: ChildProcess; jwtSecret: Buffer; refreshSalt: string } {
   const jwtSecret = Buffer.from(crypto.randomUUID() + crypto.randomUUID());
   const refreshSalt = Buffer.from(crypto.randomUUID() + crypto.randomUUID()).toString("base64");
@@ -263,22 +357,27 @@ function startMcp(
     UNIVERSAL_PAYWALL_ASSET: deploy.usdc_address,
     UNIVERSAL_PAYWALL_PAY_TO: PAYEE,
     UNIVERSAL_PAYWALL_PAYER_WALLET: deploy.payer_address,
-    UNIVERSAL_PAYWALL_APPROVAL_URL_BASE: "http://127.0.0.1:9999/approve",
+    UNIVERSAL_PAYWALL_APPROVAL_URL_BASE: `http://127.0.0.1:${MCP_PORT}/approve`,
+    UNIVERSAL_PAYWALL_EIP712_NAME: "USD Coin",
+    UNIVERSAL_PAYWALL_EIP712_VERSION: "2",
+    UNIVERSAL_PAYWALL_CHAIN_RPC_URL: RPC,
+    UNIVERSAL_PAYWALL_CHAIN_NAME: "anvil",
+    UNIVERSAL_PAYWALL_CHAIN_CURRENCY_SYMBOL: "ETH",
+    UNIVERSAL_PAYWALL_CHAIN_CURRENCY_DECIMALS: "18",
+    MNEMONIC_APPROVAL_UI_DIST: join(APPROVAL_UI, "dist"),
     MCP_JWT_SECRET: jwtSecret.toString("base64"),
     MCP_REFRESH_SALT: refreshSalt,
     DATABASE_PATH: join(tmpDir, "attestations.db"),
-    // Force the deferred-sign callback to use synthetic local ids so the e2e
-    // test can complete the full write → recall loop without a live Arweave +
-    // Solana stack. Production browser flows still anchor for real.
-    MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR: "1",
+    MNEMONIC_CONFIG_DIR: configDir,
+    SOLANA_RPC_URL: `http://127.0.0.1:${SOLANA_RPC_PORT}`,
+    ARWEAVE_URL: `http://127.0.0.1:${ARWEAVE_PORT}`,
   };
 
-  const proc = run(
-    join(MONOREPO, "target", "release", "mnemonic-mcp"),
-    [],
-    env,
-    MONOREPO
-  );
+  if (mockMetaMask) {
+    env.MNEMONIC_APPROVAL_MOCK_SIGNER = PAYER_KEY;
+  }
+
+  const proc = run(join(MONOREPO, "target", "release", "mnemonic-mcp"), [], env, MONOREPO);
   return { proc, jwtSecret, refreshSalt };
 }
 
@@ -361,9 +460,11 @@ async function pollAuthorization(operationId: string, timeoutMs = 30000): Promis
 }> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    const res = await fetch(`http://127.0.0.1:9999/api/authorization?operation_id=${encodeURIComponent(operationId)}`);
+    const res = await fetch(
+      `http://127.0.0.1:${MCP_PORT}/api/authorization?operation_id=${encodeURIComponent(operationId)}`
+    );
     if (res.ok) {
-      const data = await res.json() as {
+      const data = (await res.json()) as {
         scheme: string;
         payer_wallet: Hex;
         authorization: {
@@ -406,7 +507,7 @@ function mockMetaMaskInitScript(payerAddress: Hex): string {
             const res = await fetch('/api/mock-sign', {
               method: 'POST',
               headers: { 'Content-Type': 'application/json' },
-              body: JSON.stringify({ typedData }),
+              body: JSON.stringify({ typed_data: typedData }),
             });
             if (!res.ok) {
               const err = await res.text();
@@ -441,8 +542,6 @@ async function launchBrowserWithMetaMask(): Promise<{
   // expected by the operation binding.
   await wallet.switchAccount("Account 2");
 
-  // Pre-configure the local anvil network so the approval page does not have
-  // to prompt for a network switch mid-flow.
   const hasAnvil = await wallet.hasNetwork("anvil").catch(() => false);
   if (!hasAnvil) {
     await wallet.addNetwork({
@@ -465,19 +564,14 @@ async function main(): Promise<void> {
 
   tmpDir = mkdtempSync(join(tmpdir(), "up-mnemonic-e2e-"));
   console.log("tmpDir:", tmpDir);
+  const configDir = join(tmpDir, "mnemonic-config");
 
   try {
-    // 1. Build the MCP binary.
+    const useMockMetaMask = process.env.E2E_MOCK_METAMASK === "1";
+
+    // 1. Build the MCP binary (feature set depends on test mode).
     console.log("Building mnemonic-mcp...");
-    const buildProc = run(
-      "cargo",
-      ["build", "--release", "-p", "mnemonic-mcp", "--features", "local-embed"],
-      process.env,
-      MONOREPO
-    );
-    await new Promise<void>((resolve, reject) => {
-      buildProc.on("exit", (code) => (code === 0 ? resolve() : reject(new Error(`cargo build ${code}`))));
-    });
+    await cargoBuildMcp(useMockMetaMask);
 
     // 2. Start anvil and deploy contracts.
     console.log("Starting anvil...");
@@ -488,26 +582,22 @@ async function main(): Promise<void> {
     const deploy = await deployContracts();
     console.log("deploy:", deploy);
 
-    // 3. Start Universal Paywall session server.
+    // 3. Start local anchor nodes (real Solana + Arweave local testnets).
+    startLocalAnchors();
+    await waitForSolanaValidator();
+    await waitForArlocal();
+
+    // 4. Start Universal Paywall session server.
     console.log("Starting up-session-facilitator...");
     startUniversalPaywall(deploy);
     await waitForPort(UP_PORT);
 
-    // 3b. Start the browser approval page server.
-    console.log("Starting browser approval server...");
-    const useMockMetaMask = process.env.E2E_MOCK_METAMASK === "1";
+    // 5. Build the approval UI package and start the browser approval server.
+    console.log("Building approval UI...");
+    await buildApprovalUi();
     console.log("E2E mock MetaMask:", useMockMetaMask);
 
-    const approvalConfig: ApprovalServerConfig = {
-      port: 9999,
-      facilitatorUrl: `http://127.0.0.1:${UP_PORT}`,
-      facilitatorApiKey: "k",
-      ...(useMockMetaMask ? { mockSignerKey: PAYER_KEY } : {}),
-    };
-    approvalServer = startApprovalServer(approvalConfig);
-    await waitForPort(9999);
-
-    // 4. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
+    // 6. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
     console.log("Starting mnemonic-mcp...");
 
     // Owner identity: generate an Ed25519 keypair. The base58 pubkey is used
@@ -517,10 +607,13 @@ async function main(): Promise<void> {
     const ownerPubkey = bs58.encode(ownerPublicKey);
     console.log("owner pubkey:", ownerPubkey);
 
-    const mcp = startMcp(deploy, ownerPubkey);
+    const mcp = startMcp(deploy, ownerPubkey, configDir, useMockMetaMask);
     await waitForPort(MCP_PORT, 180000);
 
-    // 5. First sign_memory call should be payment-required.
+    // 7. Fund the MCP server's Solana identity so it can pay memo tx fees.
+    await airdropToMcpIdentity(configDir);
+
+    // 8. First sign_memory call should be payment-required.
     const jwtSecret = mcp.jwtSecret;
     ok(jwtSecret.length >= 32, "jwt secret not set");
     const jwt = mintTestJwt(jwtSecret, ownerPubkey);
@@ -544,10 +637,10 @@ async function main(): Promise<void> {
     ok(data.operation_id === operationId, "operation_id mismatch in quote");
     ok(data.scheme === "exact", `expected scheme exact, got ${data.scheme}`);
 
-    // 6. Browser approval: open the approval_url in a headless browser, click
+    // 9. Browser approval: open the approval_url on the MCP server, click
     // the approve button, and wait for the page to report success. The page
     // signs the EIP-3009 authorization in-browser and submits it to the
-    // approval server's /api/submit endpoint.
+    // MCP server's /api/settle endpoint.
     console.log("Launching browser for approval_url:", data.approval_url);
     if (useMockMetaMask) {
       browser = await chromium.launch({ headless: true });
@@ -567,9 +660,6 @@ async function main(): Promise<void> {
     await page.goto(data.approval_url, { waitUntil: "networkidle" });
     await page.click("#approve-btn");
     if (!useMockMetaMask && metamaskWallet) {
-      // The page first asks MetaMask to connect (eth_requestAccounts), then
-      // signs the EIP-3009 authorization. Automate both confirmations so the
-      // test runs without manual clicks.
       console.log("Confirming MetaMask connection...");
       await metamaskWallet.approve();
       console.log("Confirming MetaMask signature...");
@@ -584,11 +674,11 @@ async function main(): Promise<void> {
     }
     console.log("Browser approval completed");
 
-    // 6b. Retrieve the signed authorization from the approval server.
+    // 9b. Retrieve the signed authorization from the MCP server.
     const auth = await pollAuthorization(operationId);
     console.log("retrieved authorization:", auth);
 
-    // 7. Retry with X-Payment header.
+    // 10. Retry with X-Payment header.
     const xPayment = JSON.stringify({
       scheme: "exact",
       payer_wallet: deploy.payer_address,
@@ -620,10 +710,10 @@ async function main(): Promise<void> {
     ok(secondPayload?.correlation_id, "missing correlation_id after payment gate");
     ok(secondPayload?.canonical_cbor_b64, "missing canonical_cbor_b64");
 
-    // 7b. Complete the deferred signing: COSE_Sign1 the canonical CBOR and
+    // 10b. Complete the deferred signing: COSE_Sign1 the canonical CBOR and
     // POST to /api/sign-callback. This persists the memory so recall can find
-    // it. We force synthetic anchors via MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR so
-    // the test does not require live Arweave + Solana infrastructure.
+    // it. With STORAGE_MODE=full this performs a real Arweave upload + Solana
+    // memo anchor against the local testnet nodes.
     const canonicalCbor = Buffer.from(secondPayload.canonical_cbor_b64, "base64");
     const coseBytes = signCose(canonicalCbor, ownerPrivateKey, ownerPublicKey);
     const coseB64 = coseBytes.toString("base64");
@@ -634,7 +724,21 @@ async function main(): Promise<void> {
     const callbackStatus = (callback.json as any)?.status as string | undefined;
     ok(callbackStatus === "ok", `expected status ok, got ${callbackStatus}`);
 
-    // 8. Assert on-chain payee balance increased.
+    // Verify the attestation used real (local) tx ids, not synthetic local: ids.
+    const callbackJson = callback.json as {
+      solana_tx?: string;
+      arweave_tx?: string;
+    };
+    ok(
+      callbackJson.solana_tx && !callbackJson.solana_tx.startsWith("local:"),
+      "expected real solana_tx anchor"
+    );
+    ok(
+      callbackJson.arweave_tx && !callbackJson.arweave_tx.startsWith("local:"),
+      "expected real arweave_tx anchor"
+    );
+
+    // 11. Assert on-chain payee balance increased.
     const publicClient = createPublicClient({ chain, transport: http(RPC) });
     const usdcAbi = [
       {
@@ -654,7 +758,7 @@ async function main(): Promise<void> {
     ok(payeeBalance >= BigInt(data.amount), `payee balance ${payeeBalance} < ${data.amount}`);
     console.log("payee balance:", payeeBalance.toString());
 
-    // 9. Recall the memory and assert it is returned.
+    // 12. Recall the memory and assert it is returned.
     const recall = await callMcp(jwt, {
       jsonrpc: "2.0",
       id: 3,
@@ -682,11 +786,6 @@ async function main(): Promise<void> {
     }
     try {
       await browser?.close();
-    } catch {
-      // ignore
-    }
-    try {
-      approvalServer?.close();
     } catch {
       // ignore
     }

@@ -4,14 +4,14 @@ This package orchestrates a full, reproducible smoke test of the exact x402 paym
 
 It proves that a paying client can:
 
-1. Receive a 402 Payment Required response from `mnemonic-mcp`.
-2. Open a browser approval page and authorize an exact USDC (EIP-3009) payment.
+1. Receive a `402 Payment Required` response from `mnemonic-mcp`.
+2. Open a browser approval page hosted by `mnemonic-mcp` and authorize an exact USDC (EIP-3009) payment.
 3. Submit the signed authorization so the facilitator settles on-chain.
 4. Retry the original MCP call with the payment proof and pass the gate.
 5. Complete a deferred client signature (COSE_Sign1) to anchor the memory.
 6. Recall the stored memory and verify the on-chain payee balance increased.
 
-Live Arweave/Solana anchoring is substituted with synthetic `local:` ids (via `MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR=1`) so the full write → sign → recall loop can run offline and in CI. Production browser flows still anchor for real.
+Local anchoring uses a real `solana-test-validator` and `arlocal` against a local anvil EVM chain, so the test exercises the same code paths as production.
 
 ---
 
@@ -47,7 +47,7 @@ npx playwright install chromium
 npm test
 ```
 
-The first run compiles `mnemonic-mcp` with `--features local-embed`, which may take a few minutes. Subsequent runs reuse the cached Rust artifact and are much faster.
+The first run compiles `mnemonic-mcp` with `--features local-embed,approval-mock-signer`, which may take a few minutes. Subsequent runs reuse the cached Rust artifact and are much faster.
 
 ---
 
@@ -55,22 +55,24 @@ The first run compiles `mnemonic-mcp` with `--features local-embed`, which may t
 
 `src/test.ts` performs the following steps in order:
 
-1. **Kills stale processes** left over from previous runs (`anvil`, `mnemonic-mcp`, `session-cli.js`).
-2. **Builds** `mnemonic-mcp` in release mode with `local-embed`.
+1. **Kills stale processes** left over from previous runs (`anvil`, `mnemonic-mcp`, `solana-test-validator`, `arlocal`, `session-cli.js`).
+2. **Builds** `mnemonic-mcp` in release mode with `local-embed` (+ `approval-mock-signer` in mock mode).
 3. **Starts a local anvil EVM chain** on port `8545`.
 4. **Deploys** `MockUsdcEip3009` + `SessionStakeVaultFactory` and funds a test payer via `universal-paywall/scripts/e2e-exact-anvil.ts`.
-5. **Starts the Universal Paywall synchronous session facilitator** on port `8403`.
-6. **Builds and starts the browser approval server** on port `9999`.
-7. **Starts `mnemonic-mcp`** in HTTP mode with `PAYMENT_MODE=x402` on port `3000`.
-8. **Calls `mnemonic_sign_memory`** (participate mode) without payment → receives HTTP `402` + a quote with `approval_url`.
-9. **Opens the `approval_url`** in a Chromium browser:
-   - Mock mode injects a fake `window.ethereum` provider.
-   - Real mode loads the MetaMask extension and automates connect + signature popups.
-10. **The approval page signs** an EIP-3009 `TransferWithAuthorization` and submits it to `/api/settle`, which proxies settlement to the facilitator.
-11. **Retries the same MCP call** with the `X-Payment` header → the payment gate passes.
-12. **Generates an Ed25519 owner keypair**, builds a COSE_Sign1 envelope over the returned canonical CBOR, and POSTs it to `/api/sign-callback`.
-13. **Verifies** the payee USDC balance increased on-chain.
-14. **Calls `mnemonic_recall`** and asserts the stored memory is returned.
+5. **Starts local anchor nodes**: `solana-test-validator` on port `8899` and `arlocal` on port `1984`.
+6. **Starts the Universal Paywall synchronous session facilitator** on port `8403`.
+7. **Builds the approval UI package** (`@universal-paywall/approval-ui`).
+8. **Starts `mnemonic-mcp`** in HTTP mode with `PAYMENT_MODE=x402` on port `3000`, serving the approval UI itself.
+9. **Airdrops SOL** to the MCP server's Solana identity so it can pay memo-transaction fees.
+10. **Calls `mnemonic_sign_memory`** (participate mode) without payment → receives HTTP `402` + a quote with `approval_url`.
+11. **Opens the `approval_url`** in a Chromium browser:
+    - Mock mode injects a fake `window.ethereum` provider.
+    - Real mode loads the MetaMask extension and automates connect + signature popups.
+12. **The approval page signs** an EIP-3009 `TransferWithAuthorization` and submits it to `/api/settle`, which proxies settlement to the facilitator.
+13. **Retries the same MCP call** with the `X-Payment` header → the payment gate passes.
+14. **Generates an Ed25519 owner keypair**, builds a COSE_Sign1 envelope over the returned canonical CBOR, and POSTs it to `/api/sign-callback`.
+15. **Verifies** real `solana_tx` and `arweave_tx` tx ids are returned and that the payee USDC balance increased on-chain.
+16. **Calls `mnemonic_recall`** and asserts the stored memory is returned.
 
 ---
 
@@ -78,21 +80,21 @@ The first run compiles `mnemonic-mcp` with `--features local-embed`, which may t
 
 ```
 ┌─────────────────┐      ┌─────────────────────────┐      ┌──────────────────┐
-│   e2e harness   │─────▶│   approval server :9999 │─────▶│   facilitator    │
-│   src/test.ts   │      │   src/approval-server.ts│      │   :8403          │
-└─────────────────┘      └─────────────────────────┘      └──────────────────┘
-         │                          │                              │
-         │                          ▼                              ▼
-         │                ┌─────────────────────┐         ┌───────────────┐
-         │                │ approval page       │         │   anvil :8545 │
-         │                │ dist/approval-ui/   │         │   local EVM   │
-         │                └─────────────────────┘         └───────────────┘
+│   e2e harness   │─────▶│   mnemonic-mcp :3000    │─────▶│   facilitator    │
+│   src/test.ts   │      │   serves approval UI    │      │   :8403          |
+└─────────────────┘      │   proxies quote/settle  │      └──────────────────┘
+         │               └─────────────────────────┘              │
+         │                          │                             ▼
+         │                          ▼                    ┌───────────────┐
+         │                ┌─────────────────────┐         │   anvil :8545 │
+         │                │ approval page       │         │   local EVM   │
+         │                │ /approve            │         └───────────────┘
+         │                └─────────────────────┘
          │
          ▼
 ┌─────────────────────────────────────────────────────────────────────────┐
-│                         mnemonic-mcp :3000                              │
-│    PAYMENT_MODE=x402  →  Universal Paywall exact rail                     │
-│    MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR=1  →  synthetic local anchors       │
+│              solana-test-validator :8899  +  arlocal :1984               │
+│                       real local anchoring                               │
 └─────────────────────────────────────────────────────────────────────────┘
 ```
 
@@ -101,7 +103,8 @@ The first run compiles `mnemonic-mcp` with `--features local-embed`, which may t
 ## Prerequisites
 
 - [Foundry](https://book.getfoundry.sh/) (`anvil` on PATH)
-- Rust toolchain with `cargo` (builds `mnemonic-mcp` with `--features local-embed`)
+- Solana CLI (`solana`, `solana-test-validator` on PATH)
+- Rust toolchain with `cargo` (builds `mnemonic-mcp`)
 - Node.js 20+ and `npm`
 - Chromium browser (Playwright installs it automatically with `npx playwright install chromium`)
 - For real MetaMask mode: enough disk space for the MetaMask extension zip (~50 MB)
@@ -127,7 +130,7 @@ This is the recommended mode for CI and fast local feedback. It injects a fake `
 ```bash
 npm test
 # equivalent to
-E2E_MOCK_METAMASK=1 npm run test
+E2E_MOCK_METAMASK=1 npx tsx src/test.ts
 ```
 
 Expected final line:
@@ -189,7 +192,7 @@ A successful run prints these checkpoints:
 
 ```
 first response: 402 { ... }
-Launching browser for approval_url: http://127.0.0.1:9999/approve?...
+Launching browser for approval_url: http://127.0.0.1:3000/approve?...
 Confirming MetaMask connection...      # real mode only
 Confirming MetaMask signature...       # real mode only
 Browser approval completed
@@ -212,9 +215,10 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 |---|---|---|
 | Anvil RPC | `http://127.0.0.1:8545` | chain id `31337` |
 | Facilitator | `http://127.0.0.1:8403` | Universal Paywall session server |
-| MCP | `http://127.0.0.1:3000/mcp` | `PAYMENT_MODE=x402` |
-| Approval server | `http://127.0.0.1:9999` | serves UI and proxies facilitator calls |
-| Approval page | `/approve?operation_id=...&quote_id=...` | built into `dist/approval-ui/` |
+| MCP | `http://127.0.0.1:3000/mcp` | `PAYMENT_MODE=x402`, serves `/approve` |
+| Solana | `http://127.0.0.1:8899` | `solana-test-validator` |
+| Arweave | `http://127.0.0.1:1984` | `arlocal` |
+| Approval page | `/approve?operation_id=...&quote_id=...` | built by `@universal-paywall/approval-ui` |
 | Payer key | anvil account #1 | `0x7099...79C8` |
 | Facilitator key | anvil account #2 | signs settlement transactions |
 | Payee | `0x90F79bf6EB2c4f870365E785982E1f101E93b906` | receives the USDC |
@@ -225,7 +229,6 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 |---|---|---|
 | `E2E_MOCK_METAMASK` | `1` in `npm test` | Use the fake injected provider instead of the real extension. |
 | `TEST_WORKER_INDEX` / `TEST_PARALLEL_INDEX` | `0` in `npm run test:real-metamask` | Dappwright parallel-test indices. |
-| `MNEMONIC_DEFERRED_SYNTHETIC_ANCHOR` | `1` | Use synthetic `local:` ids instead of live Solana/Arweave. |
 
 ---
 
@@ -233,12 +236,13 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 
 | Symptom | Fix |
 |---|---|
-| `Port already in use` | The harness kills stale `anvil`, `mnemonic-mcp`, and `session-cli.js` processes at startup. If it still fails, run `pkill -x anvil; pkill -x mnemonic-mcp; pkill -f session-cli.js` manually. |
+| `Port already in use` | The harness kills stale processes at startup. If it still fails, run `pkill -x anvil; pkill -x mnemonic-mcp; pkill -x solana-test-validator; pkill -f arlocal; pkill -f session-cli.js` manually. |
 | `No Ethereum wallet detected` | You are running the real mode without the MetaMask extension. Run mock mode (`npm test`) or prepare the extension cache. |
 | `npm run test:real-metamask` hangs on MetaMask download | Prepare the cache manually as described above. |
 | Type errors | Run `npm run typecheck`. The project pins TypeScript 5.x; make sure you are not accidentally using a global `tsc`. |
 | Build warnings for `mnemonic-mcp` | Expected: it is compiled with `--features local-embed` so recall works without an external embedding API key. |
 | Approval page error | Check the screenshot path printed in the logs and the browser console messages. |
+| Arweave upload validation error | Make sure `arlocal` is the version pinned in `e2e/package.json`. Newer/older arlocal versions may change `/tx/solana` validation. |
 
 ---
 
@@ -247,23 +251,16 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 | Path | Purpose |
 |---|---|
 | `src/test.ts` | Main orchestrator, assertions, mock/real MetaMask setup. |
-| `src/approval-server.ts` | Express server: serves UI, proxies quote/settle/authorization to facilitator, test-only mock signer. |
-| `src/approval-ui/` | Production browser approval page source (Vite + vanilla JS + viem). |
 | `scripts/prepare-metamask-cache.js` | Extracts and patches the MetaMask extension zip for dappwright. |
-| `vite.config.js` | Vite build configuration for the approval UI. |
 | `package.json` | Test scripts and dependencies. |
 | `tsconfig.json` | TypeScript configuration. |
-
----
-
-## Future extraction
-
-The approval UI (`src/approval-ui/`) and its Vite config are intentionally self-contained so they can later move into a dedicated `@universal-paywall/approval-ui` package. Source files contain `TODO(extract-approval-ui)` markers describing the move. Until that package exists, the e2e workspace builds the UI into `dist/approval-ui/` and the approval server serves it directly.
+| `../universal-paywall/packages/approval-ui/` | Production browser approval page source (Vite + vanilla TS + viem). |
+| `../monorepo/mcp/src/approval.rs` | Approval routes embedded in `mnemonic-mcp`. |
 
 ---
 
 ## CI notes
 
-- Use `npm test` (mock mode) for CI. It is fully headless, has no extension dependency, and runs in a few seconds once the Rust artifact is cached.
-- Cache `monorepo/target/release/mnemonic-mcp` and `node_modules` between runs.
-- Do **not** commit `.metamask/` or `dist/approval-ui/`; both are gitignored. The approval UI is rebuilt on every test run.
+- Use `npm test` (mock mode) for CI. It is fully headless, has no extension dependency, and runs in a few minutes once the Rust artifact is cached.
+- Cache `monorepo/target/release/mnemonic-mcp`, `universal-paywall/packages/approval-ui/dist`, and `node_modules` between runs.
+- Do **not** commit `.metamask/` or `.tmp/` directories; both are gitignored.

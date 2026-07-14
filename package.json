@@ -3,21 +3,19 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "build:ui": "vite build",
+    "build:ui": "cd ../universal-paywall/packages/approval-ui && npm run build",
     "prepare-metamask-cache": "node scripts/prepare-metamask-cache.js",
-    "test": "E2E_MOCK_METAMASK=1 npm run build:ui && E2E_MOCK_METAMASK=1 tsx src/test.ts",
-    "test:real-metamask": "TEST_WORKER_INDEX=0 TEST_PARALLEL_INDEX=0 npm run build:ui && TEST_WORKER_INDEX=0 TEST_PARALLEL_INDEX=0 tsx src/test.ts",
+    "test": "E2E_MOCK_METAMASK=1 tsx src/test.ts",
+    "test:real-metamask": "tsx src/test.ts",
     "typecheck": "tsc --noEmit"
   },
   "dependencies": {
+    "@noble/curves": "^1.4.0",
     "@types/bs58": "^4.0.4",
     "@types/cbor": "^5.0.1",
-    "@types/express": "^5.0.6",
     "@types/jsonwebtoken": "^9.0.10",
     "bs58": "^6.0.0",
     "cbor": "^10.0.12",
-    "cbor-x": "^1.6.4",
-    "express": "^5.2.1",
     "jsonwebtoken": "^9.0.3",
     "playwright": "^1.61.1",
     "viem": "^2.55.1"
@@ -25,8 +23,8 @@
   "devDependencies": {
     "@tenkeylabs/dappwright": "^2.13.4",
     "@types/node": "^20.0.0",
+    "arlocal": "^1.1.66",
     "tsx": "^4.7.0",
-    "typescript": "^5.4.0",
-    "vite": "^8.1.4"
+    "typescript": "^5.4.0"
   }
 }
