@@ -441,6 +441,19 @@ async function launchBrowserWithMetaMask(): Promise<{
   // expected by the operation binding.
   await wallet.switchAccount("Account 2");
 
+  // Pre-configure the local anvil network so the approval page does not have
+  // to prompt for a network switch mid-flow.
+  const hasAnvil = await wallet.hasNetwork("anvil").catch(() => false);
+  if (!hasAnvil) {
+    await wallet.addNetwork({
+      networkName: "anvil",
+      rpc: RPC,
+      chainId: CHAIN_ID,
+      symbol: "ETH",
+    });
+  }
+  await wallet.switchNetwork("anvil");
+
   const page = await context.newPage();
   return { browser: context, page, wallet };
 }
@@ -554,6 +567,11 @@ async function main(): Promise<void> {
     await page.goto(data.approval_url, { waitUntil: "networkidle" });
     await page.click("#approve-btn");
     if (!useMockMetaMask && metamaskWallet) {
+      // The page first asks MetaMask to connect (eth_requestAccounts), then
+      // signs the EIP-3009 authorization. Automate both confirmations so the
+      // test runs without manual clicks.
+      console.log("Confirming MetaMask connection...");
+      await metamaskWallet.approve();
       console.log("Confirming MetaMask signature...");
       await metamaskWallet.sign();
     }
