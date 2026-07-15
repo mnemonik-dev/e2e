@@ -87,8 +87,10 @@ let page: Page | undefined;
 let metamaskWallet: MetaMaskWallet | undefined;
 
 function fail(msg: string): never {
-  console.error("FAIL:", msg);
-  process.exit(1);
+  // Throwing lets `main`'s finally block stop local validators and browser
+  // processes. Calling process.exit here used to bypass that cleanup and made
+  // a failed iteration contaminate the next one.
+  throw new Error(msg);
 }
 
 function ok(cond: unknown, msg: string): asserts cond {
@@ -658,8 +660,9 @@ async function approveWithRealMetaMask(
   await handleMetaMaskSign(signPopup, tmpDir);
 }
 
-function mockMetaMaskInitScript(payerAddress: Hex): string {
+function mockMetaMaskInitScript(payerAddress: Hex, rejectFirstSignature = false): string {
   return `
+    let rejectNextTypedDataSignature = ${JSON.stringify(rejectFirstSignature)};
     window.ethereum = {
       isMetaMask: true,
       _selectedAddress: ${JSON.stringify(payerAddress)},
@@ -675,6 +678,12 @@ function mockMetaMaskInitScript(payerAddress: Hex): string {
           case 'wallet_addEthereumChain':
             return null;
           case 'eth_signTypedData_v4': {
+            if (rejectNextTypedDataSignature) {
+              rejectNextTypedDataSignature = false;
+              const error = new Error('User rejected request');
+              error.code = 4001;
+              throw error;
+            }
             const typedData = JSON.parse(params[1]);
             const res = await fetch('/api/mock-sign', {
               method: 'POST',
@@ -904,7 +913,7 @@ async function main(): Promise<void> {
       page = await browser.newPage();
       page.on("console", (msg) => console.log(`[browser:${msg.type()}]`, msg.text()));
       page.on("pageerror", (err) => console.error("[browser:error]", err.message));
-      await page.addInitScript(mockMetaMaskInitScript(deploy.payer_address));
+      await page.addInitScript(mockMetaMaskInitScript(deploy.payer_address, true));
     } else {
       const mm = await launchBrowserWithMetaMask();
       browser = mm.browser;
@@ -938,6 +947,14 @@ async function main(): Promise<void> {
     }
 
     if (useMockMetaMask) {
+      // A user rejection must leave the quote available for a safe retry and
+      // must not result in a settlement. The deterministic mock rejects only
+      // this first signature; the next click follows the normal happy path.
+      await page.click("#approve-btn");
+      await page.waitForSelector("#status.err", { timeout: 10000 });
+      const rejectionStatus = (await page.locator("#status").textContent()) ?? "";
+      console.log("wallet rejection status:", rejectionStatus.trim());
+      ok(rejectionStatus.toLowerCase().includes("reject"), "wallet rejection was not shown");
       await page.click("#approve-btn");
     } else if (metamaskWallet && browser) {
       // Real MetaMask extension: let dappwright detect and confirm the connect
@@ -1025,7 +1042,10 @@ async function main(): Promise<void> {
       functionName: "balanceOf",
       args: [PAYEE],
     });
-    ok(payeeBalance >= BigInt(data.amount), `payee balance ${payeeBalance} < ${data.amount}`);
+    ok(
+      payeeBalance === BigInt(data.amount),
+      `payee balance ${payeeBalance} must equal exactly one payment of ${data.amount}`
+    );
     console.log("payee balance:", payeeBalance.toString());
 
     // A browser retry after a successful callback must not re-run delivery or
@@ -1098,7 +1118,15 @@ async function main(): Promise<void> {
   }
 }
 
-main().catch((e) => {
-  console.error("E2E ERROR:", e);
-  process.exit(1);
-});
+function writeE2eResult(result: Record<string, unknown>): void {
+  const path = process.env.E2E_RESULT_FILE;
+  if (path) writeFileSync(path, `${JSON.stringify(result)}\n`, { mode: 0o600 });
+}
+
+main()
+  .then(() => writeE2eResult({ status: "passed" }))
+  .catch((e) => {
+    console.error("E2E ERROR:", e);
+    writeE2eResult({ status: "failed", error: e instanceof Error ? e.message : String(e) });
+    process.exitCode = 1;
+  });
