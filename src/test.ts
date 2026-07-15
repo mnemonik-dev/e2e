@@ -857,31 +857,47 @@ async function main(): Promise<void> {
     // 7. Fund the MCP server's Solana identity so it can pay memo tx fees.
     await airdropToMcpIdentity(configDir);
 
-    // 8. First sign_memory call should be payment-required.
+    // 8. First sign_memory call creates the canonical unsigned artifact.
     const jwtSecret = mcp.jwtSecret;
     ok(jwtSecret.length >= 32, "jwt secret not set");
     const jwt = mintTestJwt(jwtSecret, ownerPubkey);
 
     const content = "universal-paywall-e2e";
-    const operationId = crypto.randomUUID();
-
     const first = await callMcp(jwt, {
       jsonrpc: "2.0",
       id: 1,
       method: "tools/call",
       params: {
         name: "mnemonic_sign_memory",
-        arguments: { content, mode: "participate", operation_id: operationId },
+        arguments: { content, mode: "participate" },
       },
     });
     console.log("first response:", first.status, JSON.stringify(first.json, null, 2));
-    ok(first.status === 402, `expected 402, got ${first.status}`);
-    const data = (first.json as any)?.error?.data as UpQuote;
-    ok(data, "missing 402 data");
-    ok(data.operation_id === operationId, "operation_id mismatch in quote");
+    ok(first.status === 200, `expected unsigned artifact response, got ${first.status}`);
+    const firstContentText = (first.json as any)?.result?.content?.[0]?.text as string | undefined;
+    ok(firstContentText, "missing unsigned artifact response");
+    const firstPayload = JSON.parse(firstContentText) as {
+      correlation_id?: string;
+      canonical_cbor_b64?: string;
+    };
+    ok(firstPayload.correlation_id, "missing correlation_id before payment");
+    ok(firstPayload.canonical_cbor_b64, "missing canonical_cbor_b64 before payment");
+
+    // 9. The client signs the exact canonical artifact first. The callback
+    // verifies and stages that COSE envelope, then creates the exact quote
+    // bound to the signed-envelope hash.
+    const canonicalCbor = Buffer.from(firstPayload.canonical_cbor_b64, "base64");
+    const coseBytes = signCose(canonicalCbor, ownerPrivateKey, ownerPublicKey);
+    const coseB64 = coseBytes.toString("base64");
+    const quoteCallback = await signCallback(firstPayload.correlation_id, coseB64, ownerPubkey);
+    console.log("signed-artifact quote response:", quoteCallback.status, JSON.stringify(quoteCallback.json, null, 2));
+    ok(quoteCallback.status === 402, `expected 402 after client signing, got ${quoteCallback.status}`);
+    const data = (quoteCallback.json as any)?.payment as UpQuote;
+    ok(data, "missing payment quote after client signing");
+    ok(data.operation_id === firstPayload.correlation_id, "operation_id must equal signed artifact correlation_id");
     ok(data.scheme === "exact", `expected scheme exact, got ${data.scheme}`);
 
-    // 9. Browser approval: open the approval_url on the MCP server, click
+    // 10. Browser approval: open the approval_url on the MCP server, click
     // the approve button, and wait for the page to report success. The page
     // signs the EIP-3009 authorization in-browser and submits it to the
     // MCP server's /api/settle endpoint.
@@ -940,51 +956,10 @@ async function main(): Promise<void> {
     }
     console.log("Browser approval completed");
 
-    // 9b. Retrieve the signed authorization from the MCP server.
-    const auth = await pollAuthorization(operationId);
-    console.log("retrieved authorization:", auth);
-
-    // 10. Retry with X-Payment header.
-    const xPayment = JSON.stringify({
-      scheme: "exact",
-      payer_wallet: deploy.payer_address,
-      authorization: auth,
-    });
-
-    const second = await callMcp(
-      jwt,
-      {
-        jsonrpc: "2.0",
-        id: 2,
-        method: "tools/call",
-        params: {
-          name: "mnemonic_sign_memory",
-          arguments: { content, mode: "participate", operation_id: operationId },
-        },
-      },
-      { "X-Payment": xPayment }
-    );
-    console.log("second response:", second.status, JSON.stringify(second.json, null, 2));
-    ok(second.status === 200, `expected 200 after payment, got ${second.status}`);
-    const secondContentText = (second.json as any)?.result?.content?.[0]?.text as string | undefined;
-    ok(secondContentText, "missing content text after payment gate");
-    const secondPayload = JSON.parse(secondContentText) as {
-      correlation_id?: string;
-      canonical_cbor_b64?: string;
-      receipt?: unknown;
-    };
-    ok(secondPayload?.correlation_id, "missing correlation_id after payment gate");
-    ok(secondPayload?.canonical_cbor_b64, "missing canonical_cbor_b64");
-
-    // 10b. Complete the deferred signing: COSE_Sign1 the canonical CBOR and
-    // POST to /api/sign-callback. This persists the memory so recall can find
-    // it. With STORAGE_MODE=full this performs a real Arweave upload + Solana
-    // memo anchor against the local testnet nodes.
-    const canonicalCbor = Buffer.from(secondPayload.canonical_cbor_b64, "base64");
-    const coseBytes = signCose(canonicalCbor, ownerPrivateKey, ownerPublicKey);
-    const coseB64 = coseBytes.toString("base64");
-
-    const callback = await signCallback(secondPayload.correlation_id, coseB64, ownerPubkey);
+    // 11. Re-submit the same signed artifact. The server reads the settled
+    // provider receipt by operation_id and anchors exactly those COSE bytes;
+    // no raw EIP-3009 authorization is read back by the test or client.
+    const callback = await signCallback(firstPayload.correlation_id, coseB64, ownerPubkey);
     console.log("sign-callback response:", callback.status, JSON.stringify(callback.json, null, 2));
     ok(callback.status === 200, `expected 200 from sign-callback, got ${callback.status}`);
     const callbackStatus = (callback.json as any)?.status as string | undefined;
@@ -1043,7 +1018,7 @@ async function main(): Promise<void> {
     const recalledContent = recallPayload.results[0]?.content;
     ok(recalledContent === content, `recalled content mismatch: ${recalledContent}`);
 
-    console.log("\nE2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback → recall");
+    console.log("\nE2E PASS: canonical artifact → client COSE sign → quote → EIP-3009 settle → anchor → recall");
   } finally {
     try {
       await page?.close();
