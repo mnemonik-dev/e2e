@@ -468,45 +468,6 @@ function signCose(canonicalCbor: Buffer, privateKey: Uint8Array, publicKey: Uint
   return cbor.encode(coseSign1);
 }
 
-async function pollAuthorization(operationId: string, timeoutMs = 30000): Promise<{
-  signature: Hex;
-  authorization: {
-    from: Hex;
-    to: Hex;
-    value: string;
-    validAfter: string;
-    validBefore: string;
-    nonce: Hex;
-  };
-}> {
-  const deadline = Date.now() + timeoutMs;
-  while (Date.now() < deadline) {
-    const res = await fetch(
-      `http://127.0.0.1:${MCP_PORT}/api/authorization?operation_id=${encodeURIComponent(operationId)}`
-    );
-    if (res.ok) {
-      const data = (await res.json()) as {
-        scheme: string;
-        payer_wallet: Hex;
-        authorization: {
-          signature: Hex;
-          authorization: {
-            from: Hex;
-            to: Hex;
-            value: string;
-            validAfter: string;
-            validBefore: string;
-            nonce: Hex;
-          };
-        };
-      };
-      return data.authorization;
-    }
-    await sleep(200);
-  }
-  fail(`authorization not available for ${operationId} within ${timeoutMs}ms`);
-}
-
 async function dumpPopup(popup: Page, tmpDir: string, label: string): Promise<void> {
   const ts = Date.now();
   const url = popup.url();
@@ -991,6 +952,25 @@ async function main(): Promise<void> {
       throw e;
     }
     console.log("Browser approval completed");
+
+    // The browser resumes through a durable receipt/status endpoint. The
+    // former raw EIP-3009 authorization endpoint must not exist in production.
+    const statusResponse = await fetch(
+      `http://127.0.0.1:${MCP_PORT}/api/operations/${encodeURIComponent(firstPayload.correlation_id)}`
+    );
+    ok(statusResponse.ok, `operation status failed: ${statusResponse.status}`);
+    const operationStatus = (await statusResponse.json()) as {
+      operation_id?: string;
+      state?: string;
+      receipt?: { operation_id?: string } | null;
+    };
+    ok(operationStatus.operation_id === firstPayload.correlation_id, "operation status id mismatch");
+    ok(operationStatus.state === "payment_ready", `expected payment_ready, got ${operationStatus.state}`);
+    ok(operationStatus.receipt?.operation_id === firstPayload.correlation_id, "missing durable provider receipt");
+    const legacyAuthorization = await fetch(
+      `http://127.0.0.1:${MCP_PORT}/api/authorization?operation_id=${encodeURIComponent(firstPayload.correlation_id)}`
+    );
+    ok(legacyAuthorization.status === 404, "raw authorization endpoint must not be routed");
 
     // The signed artifact, quote, and wallet settlement must survive an MCP
     // restart. The final callback below therefore has no in-memory pending
