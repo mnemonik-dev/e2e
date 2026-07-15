@@ -16,7 +16,7 @@
  *      POST to /api/sign-callback (real local anchoring).
  *  10. Assert on-chain payee balance increased and recall returns the memory.
  */
-import { readFileSync, writeFileSync, chmodSync, mkdtempSync } from "node:fs";
+import { readFileSync, writeFileSync, chmodSync, mkdtempSync, existsSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, dirname } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -29,7 +29,7 @@ import { ed25519 } from "@noble/curves/ed25519";
 import bs58 from "bs58";
 import cbor from "cbor";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
-import { bootstrap, getWallet, MetaMaskWallet, type Dappwright } from "@tenkeylabs/dappwright";
+import { MetaMaskWallet } from "@tenkeylabs/dappwright";
 
 const __dirname = dirname(fileURLToPath(import.meta.url));
 const WORKSPACE = join(__dirname, "..", "..");
@@ -44,6 +44,8 @@ const SOLANA_RPC_PORT = 8899;
 const ARWEAVE_PORT = 1984;
 const RPC = `http://127.0.0.1:${ANVIL_PORT}`;
 const CHAIN_ID = 31337;
+const CHAIN_ID_HEX = "0x" + CHAIN_ID.toString(16);
+const CHAIN_NAME = "Anvil Local";
 
 const PAYER_KEY =
   "0x59c6995e998f97a5a0044966f0945389dc9e86dae88c7a8412f4603b6b78690d" as Hex;
@@ -53,7 +55,7 @@ const PAYEE = "0x90F79bf6EB2c4f870365E785982E1f101E93b906" as Hex;
 
 const chain = defineChain({
   id: CHAIN_ID,
-  name: "anvil",
+  name: CHAIN_NAME,
   nativeCurrency: { name: "Ether", symbol: "ETH", decimals: 18 },
   rpcUrls: { default: { http: [RPC] } },
 });
@@ -81,7 +83,7 @@ const procs: ChildProcess[] = [];
 let tmpDir: string;
 let browser: Browser | BrowserContext | undefined;
 let page: Page | undefined;
-let metamaskWallet: Dappwright | undefined;
+let metamaskWallet: MetaMaskWallet | undefined;
 
 function fail(msg: string): never {
   console.error("FAIL:", msg);
@@ -276,7 +278,7 @@ function startUniversalPaywall(deploy: DeployResult): ChildProcess {
     USDC_EIP712_NAME: "USD Coin",
     USDC_EIP712_VERSION: "2",
     SERVICE_ID: "mnemonic-e2e",
-    NETWORK: "eip155:31337",
+    NETWORK: `eip155:${CHAIN_ID}`,
     SERVICE_PAY_TO: PAYEE,
     PAYMENT_STORE_PATH: join(tmpDir, "up-payments.json"),
     SERVICE_API_KEYS: "k",
@@ -353,7 +355,7 @@ function startMcp(
     SIGN_MEMORY_COST_MICRO_USDC: "1000",
     UNIVERSAL_PAYWALL_URL: `http://127.0.0.1:${UP_PORT}`,
     UNIVERSAL_PAYWALL_API_KEY: "k",
-    UNIVERSAL_PAYWALL_NETWORK: "eip155:31337",
+    UNIVERSAL_PAYWALL_NETWORK: `eip155:${CHAIN_ID}`,
     UNIVERSAL_PAYWALL_ASSET: deploy.usdc_address,
     UNIVERSAL_PAYWALL_PAY_TO: PAYEE,
     UNIVERSAL_PAYWALL_PAYER_WALLET: deploy.payer_address,
@@ -361,7 +363,7 @@ function startMcp(
     UNIVERSAL_PAYWALL_EIP712_NAME: "USD Coin",
     UNIVERSAL_PAYWALL_EIP712_VERSION: "2",
     UNIVERSAL_PAYWALL_CHAIN_RPC_URL: RPC,
-    UNIVERSAL_PAYWALL_CHAIN_NAME: "anvil",
+    UNIVERSAL_PAYWALL_CHAIN_NAME: CHAIN_NAME,
     UNIVERSAL_PAYWALL_CHAIN_CURRENCY_SYMBOL: "ETH",
     UNIVERSAL_PAYWALL_CHAIN_CURRENCY_DECIMALS: "18",
     MNEMONIC_APPROVAL_UI_DIST: join(APPROVAL_UI, "dist"),
@@ -486,6 +488,196 @@ async function pollAuthorization(operationId: string, timeoutMs = 30000): Promis
   fail(`authorization not available for ${operationId} within ${timeoutMs}ms`);
 }
 
+async function dumpPopup(popup: Page, tmpDir: string, label: string): Promise<void> {
+  const ts = Date.now();
+  const url = popup.url();
+  const html = await popup.content().catch(() => "<!-- content unavailable -->")
+  writeFileSync(join(tmpDir, `mm-${label}-${ts}.html`), html);
+  await popup.screenshot({ path: join(tmpDir, `mm-${label}-${ts}.png`) }).catch(() => {});
+  console.log(`[mm] ${label} popup URL:`, url);
+}
+
+async function clickVisible(popup: Page, selectors: string[], timeout = 2000): Promise<boolean> {
+  for (const sel of selectors) {
+    try {
+      const loc = popup.locator(sel).first();
+      await loc.waitFor({ state: "visible", timeout });
+      await loc.click();
+      return true;
+    } catch {
+      // try next selector
+    }
+  }
+  return false;
+}
+
+async function waitForMetaMaskPopup(
+  context: BrowserContext,
+  tmpDir: string,
+  label: string
+): Promise<Page> {
+  const deadline = Date.now() + 30000;
+  const isRequestPopup = async (candidate: Page): Promise<boolean> => {
+    if (candidate.isClosed() || !candidate.url().startsWith("chrome-extension://gadekpdjmpjjnnemgnhkbjgnjpdaakgh/")) {
+      return false;
+    }
+    const selectors = label === "connect"
+      ? ['[data-testid="confirm-btn"]', 'button:has-text("Connect")', 'button:has-text("Next")']
+      : ['[data-testid="confirm-footer-button"]', '[data-testid="signature-request-scroll-button"]', 'button:has-text("Sign")'];
+    return (await Promise.all(
+      selectors.map((selector) => candidate.locator(selector).first().isVisible().catch(() => false))
+    )).some(Boolean);
+  };
+
+  while (Date.now() < deadline) {
+    // A MetaMask request page can initially be reported as home.html; only
+    // accept it once its request-specific controls are rendered. This avoids
+    // treating the extension's idle tab as an approval notification.
+    for (const candidate of context.pages()) {
+      if (await isRequestPopup(candidate)) {
+        console.log(`[mm] detected ${label} request UI:`, candidate.url());
+        await dumpPopup(candidate, tmpDir, `${label}-open`);
+        return candidate;
+      }
+    }
+    await sleep(100);
+  }
+
+  throw new Error(`Timeout waiting for MetaMask ${label} popup`);
+}
+
+async function handleMetaMaskConnect(popup: Page, tmpDir: string): Promise<Page | null> {
+  console.log("[mm] handling connect popup...");
+  // Keep this list connect-specific. A notification can be reused for the
+  // following typed-data request; clicking its generic footer here rejects or
+  // confirms the signature before the sign handler can inspect it.
+  const primarySelectors = [
+    '[data-testid="confirm-btn"]',
+    'button:has-text("Connect")',
+    'button:has-text("Next")',
+  ];
+
+  for (let attempt = 1; attempt <= 3 && !popup.isClosed(); attempt++) {
+    if (!await clickVisible(popup, primarySelectors, 2000)) {
+      await dumpPopup(popup, tmpDir, `connect-retry-${attempt}`);
+      continue;
+    }
+
+    // Wait for the provider response to settle. If this same page becomes the
+    // signature request, return it without clicking any signature controls.
+    await Promise.race([
+      popup.waitForEvent("close").catch(() => {}),
+      sleep(1000),
+    ]);
+    if (popup.isClosed()) {
+      console.log("[mm] connect popup closed");
+      return null;
+    }
+    if (await popup.locator('[data-testid="confirm-footer-button"]').isVisible().catch(() => false)) {
+      console.log("[mm] connect popup transitioned to signature request");
+      return popup;
+    }
+
+    // MetaMask 13.x may retain the notification window at its idle route
+    // (#/) after accepting the connection instead of closing it. The missing
+    // connect control is the completion signal; the typed-data request will
+    // arrive in a subsequent notification.
+    if (!await popup.locator('[data-testid="confirm-btn"]').isVisible().catch(() => false)) {
+      console.log("[mm] connect request completed; notification returned to idle route");
+      return null;
+    }
+    await dumpPopup(popup, tmpDir, `connect-step-${attempt}`);
+  }
+
+  await dumpPopup(popup, tmpDir, "connect-failed");
+  throw new Error("MetaMask connect popup did not close or transition to a signature request");
+}
+
+async function handleMetaMaskSign(popup: Page, tmpDir: string): Promise<void> {
+  console.log("[mm] handling signature popup...");
+
+  const maxSteps = 12;
+  for (let step = 1; step <= maxSteps && !popup.isClosed(); step++) {
+    await sleep(500);
+    await dumpPopup(popup, tmpDir, `sign-step-${step}`);
+
+    // Primary sign/confirm button. The Blockaid security scan is neutralized
+    // at the network level, so the "Review alert" footer should not appear.
+    const primaryBtn = popup.locator('[data-testid="confirm-footer-button"]');
+    const fallbackSign = popup.locator('button').filter({ hasText: /^Sign( message)?$/ });
+    const fallbackConfirm = popup.locator('button').filter({ hasText: /^Confirm$/ });
+
+    let clicked = false;
+    for (const loc of [primaryBtn, fallbackSign, fallbackConfirm]) {
+      try {
+        await loc.waitFor({ state: "visible", timeout: 2000 });
+        await loc.click();
+        clicked = true;
+        break;
+      } catch {
+        // try next locator
+      }
+    }
+
+    if (clicked) {
+      await sleep(800);
+      if (popup.isClosed()) {
+        console.log("[mm] signature popup closed");
+        return;
+      }
+      continue;
+    }
+
+    // Some signature flows require scrolling to the bottom before the primary
+    // button is enabled.
+    const scrollBtn = popup.locator('[data-testid="signature-request-scroll-button"]');
+    if (await scrollBtn.isVisible().catch(() => false)) {
+      console.log("[mm] scrolling signature request...");
+      await scrollBtn.click();
+      continue;
+    }
+
+    console.log(`[mm] no clickable primary button on step ${step}, retrying...`);
+    await sleep(1000);
+  }
+
+  if (!popup.isClosed()) {
+    await dumpPopup(popup, tmpDir, "sign-failed");
+    throw new Error("MetaMask signature popup did not close after clicking primary buttons");
+  }
+  console.log("[mm] signature popup closed");
+}
+
+async function approveWithRealMetaMask(
+  page: Page,
+  context: BrowserContext,
+  tmpDir: string
+): Promise<void> {
+  // Make sure the approve button is actually enabled before clicking.
+  await page.waitForSelector("#approve-btn:not([disabled])", { timeout: 10000 });
+  console.log("approve button enabled, clicking...");
+
+  // Bring the approval page to the foreground. MetaMask's notification popup
+  // is more reliable when the requesting tab is the active tab.
+  await page.bringToFront();
+  await sleep(500);
+
+  // 1. Arm the popup watcher before clicking. Do not use Dappwright's
+  // wallet.approve(): on MetaMask 13.x its popup action can run after the
+  // notification closes, producing a "Target page ... has been closed" error.
+  const connectPopupPromise = waitForMetaMaskPopup(context, tmpDir, "connect");
+  await page.click("#approve-btn");
+  const connectPopup = await connectPopupPromise;
+  const reusedSignPopup = await handleMetaMaskConnect(connectPopup, tmpDir);
+  console.log("[mm] connect approved");
+
+  // 2. Signature popup from eth_signTypedData_v4. MetaMask can either open a
+  // fresh notification or reuse the page that just handled the connection.
+  console.log("[mm] waiting for signature popup...");
+  const signPopup = reusedSignPopup ?? await waitForMetaMaskPopup(context, tmpDir, "sign");
+  await handleMetaMaskSign(signPopup, tmpDir);
+}
+
 function mockMetaMaskInitScript(payerAddress: Hex): string {
   return `
     window.ethereum = {
@@ -498,7 +690,7 @@ function mockMetaMaskInitScript(payerAddress: Hex): string {
           case 'eth_accounts':
             return [addr];
           case 'eth_chainId':
-            return '0x' + (31337).toString(16);
+            return ${JSON.stringify(CHAIN_ID_HEX)};
           case 'wallet_switchEthereumChain':
           case 'wallet_addEthereumChain':
             return null;
@@ -527,32 +719,84 @@ function mockMetaMaskInitScript(payerAddress: Hex): string {
 async function launchBrowserWithMetaMask(): Promise<{
   browser: BrowserContext;
   page: Page;
-  wallet: Dappwright;
+  wallet: MetaMaskWallet;
 }> {
-  const [wallet, _, context] = await bootstrap("", {
-    wallet: "metamask",
-    version: MetaMaskWallet.recommendedVersion,
-    seed: "test test test test test test test test test test test junk",
-    password: "TestPassword123!",
+  // Load the prepared MetaMask extension directly instead of using dappwright's
+  // bootstrap helper. bootstrap() sometimes closes the extension's home tab and
+  // then fails to navigate back to chrome-extension://.../home.html with
+  // ERR_BLOCKED_BY_CLIENT on this MetaMask / Playwright / macOS combination.
+  const metamaskVersion = MetaMaskWallet.recommendedVersion;
+  const extensionPath = join(tmpdir(), "dappwright", "metamask", metamaskVersion.replace(/\./g, "_"));
+  if (!existsSync(extensionPath)) {
+    throw new Error(`MetaMask extension cache not found at ${extensionPath}. Run: npm run prepare-metamask-cache`);
+  }
+
+  const userDataDir = mkdtempSync(join(tmpdir(), "up-mnemonic-mm-profile-"));
+  const context = await chromium.launchPersistentContext(userDataDir, {
     headless: false,
+    args: [
+      `--disable-extensions-except=${extensionPath}`,
+      `--load-extension=${extensionPath}`,
+    ],
   });
 
-  // The seed phrase derives anvil account #1 (the payer) as the second
-  // MetaMask account. Switch to it so signatures come from the address
-  // expected by the operation binding.
+  // Wait for MetaMask's home tab to open (it usually opens automatically when
+  // the extension loads). Use the deterministic extension ID from the cached
+  // manifest key.
+  const extensionId = "gadekpdjmpjjnnemgnhkbjgnjpdaakgh";
+  const homeUrl = `chrome-extension://${extensionId}/home.html`;
+  let mmPage: Page | undefined;
+  const deadline = Date.now() + 30000;
+  while (Date.now() < deadline) {
+    mmPage = context.pages().find((p) => p.url().startsWith(homeUrl));
+    if (mmPage) break;
+    await sleep(500);
+  }
+  if (!mmPage) {
+    throw new Error("MetaMask extension home page did not open after launch");
+  }
+
+  // Run MetaMask onboarding with the deterministic test seed. Account 1 is the
+  // default onboarding account; Account 2 is anvil account #1 (the payer).
+  const wallet = new MetaMaskWallet(mmPage);
+  await wallet.setup({
+    seed: "test test test test test test test test test test test junk",
+    password: "TestPassword123!",
+  });
   await wallet.switchAccount("Account 2");
 
-  const hasAnvil = await wallet.hasNetwork("anvil").catch(() => false);
+  // Use a dedicated local network. Never label a localhost chain as Mainnet:
+  // the wallet must display the same chain identity the approval payload uses.
+  const hasAnvil = await wallet.hasNetwork(CHAIN_NAME).catch(() => false);
   if (!hasAnvil) {
     await wallet.addNetwork({
-      networkName: "anvil",
+      networkName: CHAIN_NAME,
       rpc: RPC,
       chainId: CHAIN_ID,
       symbol: "ETH",
     });
   }
-  await wallet.switchNetwork("anvil");
+  await wallet.switchNetwork(CHAIN_NAME);
 
+  // Neutralize Blockaid security-provider responses. Returning an empty/safe
+  // scan result prevents the "Malicious address" modal from appearing on the
+  // local signature request, so the real-MetaMask test can proceed directly.
+  await context.route(/security-alerts\.api\.cx\.metamask\.io/i, (route) => {
+    const url = route.request().url();
+    console.log("[mm] intercepting security request:", url);
+    if (url.includes("/address/evm/scan")) {
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify([]) });
+    } else if (url.includes("/validate/")) {
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({}) });
+    } else {
+      route.fulfill({ status: 200, contentType: "application/json", body: JSON.stringify({}) });
+    }
+  });
+
+  // Open a separate tab for the approval page. Keep the MetaMask home page
+  // open in the background so the extension service worker stays alive and the
+  // connect/sign notifications are routed through a fresh popup rather than
+  // reopening the home tab as a generic wallet page.
   const page = await context.newPage();
   return { browser: context, page, wallet };
 }
@@ -658,12 +902,34 @@ async function main(): Promise<void> {
     }
 
     await page.goto(data.approval_url, { waitUntil: "networkidle" });
-    await page.click("#approve-btn");
-    if (!useMockMetaMask && metamaskWallet) {
-      console.log("Confirming MetaMask connection...");
-      await metamaskWallet.approve();
-      console.log("Confirming MetaMask signature...");
-      await metamaskWallet.sign();
+
+    // Diagnostic snapshot of the approval page before interacting.
+    const approvalHtml = await page.content();
+    writeFileSync(join(tmpDir, "approval-page.html"), approvalHtml);
+    await page.screenshot({ path: join(tmpDir, "approval-page.png") });
+    const preStatus = (await page.locator("#status").textContent().catch(() => "")) ?? "";
+    console.log("approval page status before click:", preStatus.trim());
+
+    // Wait up to 10s for MetaMask's content script to inject window.ethereum.
+    const hasEthereum = await page.waitForFunction(
+      () => typeof (window as any).ethereum !== "undefined",
+      { timeout: 10000 }
+    ).then(() => true).catch(() => false);
+    console.log("window.ethereum injected:", hasEthereum);
+
+    if (!useMockMetaMask && hasEthereum) {
+      // MetaMask's content script is sometimes flaky in a fresh Playwright
+      // context. A reload lets it re-inject reliably before we interact.
+      console.log("Reloading approval page to ensure MetaMask is attached...");
+      await page.reload({ waitUntil: "networkidle" });
+    }
+
+    if (useMockMetaMask) {
+      await page.click("#approve-btn");
+    } else if (metamaskWallet && browser) {
+      // Real MetaMask extension: let dappwright detect and confirm the connect
+      // popup, then handle the signature notification ourselves.
+      await approveWithRealMetaMask(page, browser as BrowserContext, tmpDir);
     }
     try {
       await page.waitForSelector("#status.ok", { timeout: 30000 });
