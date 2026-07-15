@@ -25,6 +25,7 @@ import { setTimeout as sleep } from "node:timers/promises";
 import crypto, { generateKeyPairSync } from "node:crypto";
 import jwt from "jsonwebtoken";
 import { createPublicClient, defineChain, http, type Hex } from "viem";
+import { privateKeyToAccount } from "viem/accounts";
 import { ed25519 } from "@noble/curves/ed25519";
 import bs58 from "bs58";
 import cbor from "cbor";
@@ -907,9 +908,26 @@ async function main(): Promise<void> {
     const canonicalCbor = Buffer.from(firstPayload.canonical_cbor_b64, "base64");
     const coseBytes = signCose(canonicalCbor, ownerPrivateKey, ownerPublicKey);
     const coseB64 = coseBytes.toString("base64");
+    const walletLinkRequired = await signCallback(firstPayload.correlation_id, coseB64, ownerPubkey);
+    console.log("wallet-link response:", walletLinkRequired.status, JSON.stringify(walletLinkRequired.json, null, 2));
+    ok(walletLinkRequired.status === 428, `expected 428 wallet link, got ${walletLinkRequired.status}`);
+    const linkMessage = (walletLinkRequired.json as any)?.message as string | undefined;
+    ok(linkMessage, "missing wallet-link message");
+    const wallet = privateKeyToAccount(PAYER_KEY);
+    const walletLinkSignature = await wallet.signMessage({ message: linkMessage });
+    const walletLink = await fetch(
+      `http://127.0.0.1:${MCP_PORT}/api/wallet-link/${encodeURIComponent(firstPayload.correlation_id)}`,
+      {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ signature: walletLinkSignature }),
+      }
+    );
+    ok(walletLink.status === 200, `wallet link failed: ${walletLink.status}`);
+
     const quoteCallback = await signCallback(firstPayload.correlation_id, coseB64, ownerPubkey);
     console.log("signed-artifact quote response:", quoteCallback.status, JSON.stringify(quoteCallback.json, null, 2));
-    ok(quoteCallback.status === 402, `expected 402 after client signing, got ${quoteCallback.status}`);
+    ok(quoteCallback.status === 402, `expected 402 after wallet link, got ${quoteCallback.status}`);
     const data = (quoteCallback.json as any)?.payment as UpQuote;
     ok(data, "missing payment quote after client signing");
     ok(data.operation_id === firstPayload.correlation_id, "operation_id must equal signed artifact correlation_id");
