@@ -955,8 +955,11 @@ async function main(): Promise<void> {
 
     // The browser resumes through a durable receipt/status endpoint. The
     // former raw EIP-3009 authorization endpoint must not exist in production.
+    const approvalParams = new URL(data.approval_url).searchParams;
+    const resumeToken = approvalParams.get("resume_token");
+    ok(resumeToken, "approval URL must include an expiring resume capability");
     const statusResponse = await fetch(
-      `http://127.0.0.1:${MCP_PORT}/api/operations/${encodeURIComponent(firstPayload.correlation_id)}`
+      `http://127.0.0.1:${MCP_PORT}/api/operations/${encodeURIComponent(firstPayload.correlation_id)}?resume_token=${encodeURIComponent(resumeToken!)}`
     );
     ok(statusResponse.ok, `operation status failed: ${statusResponse.status}`);
     const operationStatus = (await statusResponse.json()) as {
