@@ -5,11 +5,10 @@ This package orchestrates a full, reproducible smoke test of the exact x402 paym
 It proves that a paying client can:
 
 1. Receive a `402 Payment Required` response from `mnemonic-mcp`.
-2. Open a browser approval page hosted by `mnemonic-mcp` and authorize an exact USDC (EIP-3009) payment.
-3. Submit the signed authorization so the facilitator settles on-chain.
-4. Retry the original MCP call with the payment proof and pass the gate.
-5. Complete a deferred client signature (COSE_Sign1) to anchor the memory.
-6. Recall the stored memory and verify the on-chain payee balance increased.
+2. Create a client-signed COSE artifact, verify a wallet-to-subject link, and receive an exact USDC (EIP-3009) quote bound to that signed artifact.
+3. Open a browser approval page hosted by `mnemonic-mcp` and settle the exact payment on-chain.
+4. Verify the durable provider receipt and restart MCP before delivery.
+5. Resume exactly the signed artifact, anchor it once, reject a duplicate callback, and recall it.
 
 Local anchoring uses a real `solana-test-validator` and `arlocal` against a local anvil EVM chain, so the test exercises the same code paths as production.
 
@@ -107,7 +106,7 @@ The first run compiles `mnemonic-mcp` with `--features local-embed,approval-mock
 - [Foundry](https://book.getfoundry.sh/) (`anvil` on PATH)
 - Solana CLI (`solana`, `solana-test-validator` on PATH)
 - Rust toolchain with `cargo` (builds `mnemonic-mcp`)
-- Node.js 20+ and `npm`
+- Node.js 22+ and `npm` (required by the local Dappwright checkout)
 - Chromium browser (Playwright installs it automatically with `npx playwright install chromium`)
 - For real MetaMask mode: a prepared MetaMask v13.17.0 extension cache (see below)
 
@@ -155,7 +154,7 @@ E2E_MOCK_METAMASK=1 npx tsx src/test.ts
 Expected final line:
 
 ```
-E2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback → recall
+E2E PASS: canonical artifact → client COSE sign → quote → EIP-3009 settle → anchor → recall
 ```
 
 ### Real MetaMask extension mode
@@ -227,13 +226,14 @@ approve button enabled, clicking...     # real mode only
 [mm] connect approved                   # real mode only
 [mm] waiting for signature popup...     # real mode only
 Browser approval completed
-retrieved authorization: { ... }
-second response: 200 { ... }
+wallet-link response: 200 { ... }
+signed-artifact quote response: 402 { ... }
+operation status: payment_ready with durable receipt
 sign-callback response: 200 { ... }
 payee balance: 1000
 recall response: 200 { ... }
 
-E2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback → recall
+E2E PASS: canonical artifact → client COSE sign → quote → EIP-3009 settle → anchor → recall
 ```
 
 If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits with a non-zero code. A screenshot is saved to the temporary directory on approval-page errors.
