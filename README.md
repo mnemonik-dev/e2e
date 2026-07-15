@@ -120,6 +120,23 @@ npm install
 npx playwright install chromium
 ```
 
+### Temporary local Dappwright checkout
+
+Until the open Dappwright PR is released, this checkout uses the sibling
+`../dappwright` repository through a `file:` development dependency. Build it
+before installing E2E dependencies:
+
+```bash
+cd /Users/syi/src/payments-and-extensions/dappwright
+yarn --ignore-engines build
+
+cd ../e2e
+npm install
+```
+
+After the PR is released, replace the `file:../dappwright` dependency with the
+released version and remove this temporary section.
+
 ---
 
 ## Run the tests

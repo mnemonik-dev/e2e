@@ -4,3 +4,9 @@ dist/
 .metamask/
 logs/
 test-output.log
+
+# Local MetaMask investigation artifacts (never part of the E2E fixture).
+debug-mm-*
+test-run-*.log
+scripts/debug-mm.ts
+scripts/mm-debug.cjs
