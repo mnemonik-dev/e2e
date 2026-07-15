@@ -341,7 +341,12 @@ function startMcp(
   ownerPubkey: string,
   configDir: string,
   mockMetaMask: boolean
-): { proc: ChildProcess; jwtSecret: Buffer; refreshSalt: string } {
+): {
+  proc: ChildProcess;
+  jwtSecret: Buffer;
+  refreshSalt: string;
+  env: Record<string, string>;
+} {
   const jwtSecret = Buffer.from(crypto.randomUUID() + crypto.randomUUID());
   const refreshSalt = Buffer.from(crypto.randomUUID() + crypto.randomUUID()).toString("base64");
 
@@ -380,7 +385,20 @@ function startMcp(
   }
 
   const proc = run(join(MONOREPO, "target", "release", "mnemonic-mcp"), [], env, MONOREPO);
-  return { proc, jwtSecret, refreshSalt };
+  return { proc, jwtSecret, refreshSalt, env };
+}
+
+async function restartMcp(mcp: {
+  proc: ChildProcess;
+  jwtSecret: Buffer;
+  refreshSalt: string;
+  env: Record<string, string>;
+}): Promise<typeof mcp> {
+  mcp.proc.kill("SIGTERM");
+  await new Promise<void>((resolve) => mcp.proc.once("exit", () => resolve()));
+  const proc = run(join(MONOREPO, "target", "release", "mnemonic-mcp"), [], mcp.env, MONOREPO);
+  await waitForPort(MCP_PORT, 180000);
+  return { ...mcp, proc };
 }
 
 async function callMcp(
@@ -851,7 +869,7 @@ async function main(): Promise<void> {
     const ownerPubkey = bs58.encode(ownerPublicKey);
     console.log("owner pubkey:", ownerPubkey);
 
-    const mcp = startMcp(deploy, ownerPubkey, configDir, useMockMetaMask);
+    let mcp = startMcp(deploy, ownerPubkey, configDir, useMockMetaMask);
     await waitForPort(MCP_PORT, 180000);
 
     // 7. Fund the MCP server's Solana identity so it can pay memo tx fees.
@@ -955,6 +973,12 @@ async function main(): Promise<void> {
       throw e;
     }
     console.log("Browser approval completed");
+
+    // The signed artifact, quote, and wallet settlement must survive an MCP
+    // restart. The final callback below therefore has no in-memory pending
+    // bundle or quote map available to it.
+    console.log("Restarting MCP before delivery callback...");
+    mcp = await restartMcp(mcp);
 
     // 11. Re-submit the same signed artifact. The server reads the settled
     // provider receipt by operation_id and anchors exactly those COSE bytes;
