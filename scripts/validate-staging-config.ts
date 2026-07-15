@@ -5,6 +5,11 @@
  * data. It never prints API keys, endpoint query strings, or key material.
  */
 
+import { isAbsolute } from 'node:path';
+
+const BASE_SEPOLIA_CHAIN_ID = 84532;
+const BASE_SEPOLIA_USDC = '0x036cbd53842c5426634e7929541ec2318f3dcf7e';
+
 const required = [
   'E2E_STAGING_EVM_RPC_URL',
   'E2E_STAGING_CHAIN_ID',
@@ -64,12 +69,28 @@ function main(): void {
   const irys = externalHttps('E2E_STAGING_IRYS_URL');
   const chainId = Number(requiredValue('E2E_STAGING_CHAIN_ID'));
   if (!Number.isSafeInteger(chainId) || chainId <= 0) fail('E2E_STAGING_CHAIN_ID must be a positive integer');
-  evmAddress('E2E_STAGING_USDC_ADDRESS');
+  if (chainId !== BASE_SEPOLIA_CHAIN_ID) {
+    fail(`E2E_STAGING_CHAIN_ID must be the approved Base Sepolia chain (${BASE_SEPOLIA_CHAIN_ID})`);
+  }
+  if (requiredValue('E2E_STAGING_CHAIN_NAME') !== 'Base Sepolia') {
+    fail('E2E_STAGING_CHAIN_NAME must be Base Sepolia');
+  }
+  if (evmAddress('E2E_STAGING_USDC_ADDRESS').toLowerCase() !== BASE_SEPOLIA_USDC) {
+    fail('E2E_STAGING_USDC_ADDRESS must be the approved Base Sepolia test USDC contract');
+  }
   evmAddress('E2E_STAGING_PAY_TO');
-
-  // The default choice is intentional, but deployment inputs stay explicit so
-  // a different EIP-3009-compatible testnet cannot be selected accidentally.
-  if (chainId === 31337) fail('E2E_STAGING_CHAIN_ID must not be the local Anvil chain');
+  if (requiredValue('E2E_STAGING_USDC_EIP712_NAME') !== 'USDC') {
+    fail('E2E_STAGING_USDC_EIP712_NAME must be USDC');
+  }
+  if (requiredValue('E2E_STAGING_USDC_EIP712_VERSION') !== '2') {
+    fail('E2E_STAGING_USDC_EIP712_VERSION must be 2');
+  }
+  if (!approval.pathname.startsWith('/approve')) {
+    fail('E2E_STAGING_APPROVAL_BASE must target the MCP /approve route');
+  }
+  if (!isAbsolute(requiredValue('E2E_STAGING_SOLANA_KEYPAIR_PATH'))) {
+    fail('E2E_STAGING_SOLANA_KEYPAIR_PATH must be an absolute secret-manager path');
+  }
   console.log(JSON.stringify({
     status: 'valid',
     chain_id: chainId,

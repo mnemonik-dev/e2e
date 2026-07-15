@@ -25,6 +25,7 @@ Local anchoring uses a real `solana-test-validator` and `arlocal` against a loca
 - [Run the tests](#run-the-tests)
   - [Mock MetaMask mode (default, headless)](#mock-metamask-mode-default-headless)
   - [Real MetaMask extension mode](#real-metamask-extension-mode)
+  - [External staging preflight](#external-staging-preflight)
 - [MetaMask extension cache](#metamask-extension-cache)
 - [Understanding the output](#understanding-the-output)
 - [Environment reference](#environment-reference)
@@ -170,6 +171,26 @@ npm run test:real-metamask
 ```
 
 This mode requires the MetaMask extension cache. See the next section.
+
+### External staging preflight
+
+The external-delivery gate is intentionally separate from the local test. It
+is opt-in and validates configuration without starting a wallet, browser, or
+payment. It accepts only the approved Base Sepolia + test-USDC rail and emits
+endpoint hostnames and variable names—not secrets or query strings.
+
+```bash
+set -a
+source .env.staging       # stored outside Git; start from .env.staging.example
+set +a
+npm run staging:validate
+```
+
+It fails closed for localhost endpoints, embedded credentials, a non-HTTPS
+endpoint, a non-Base-Sepolia chain, a different USDC contract, an incorrect
+EIP-712 domain, a missing `/approve` route, or a relative Solana key path.
+Passing this command is a precondition for the separately approved external
+E2E; it does not settle a payment or expose a wallet authorization.
 
 ---
 
