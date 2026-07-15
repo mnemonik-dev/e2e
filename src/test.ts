@@ -202,6 +202,31 @@ async function deployContracts(): Promise<DeployResult> {
   return result;
 }
 
+async function buildContracts(): Promise<void> {
+  console.log("Building Universal Paywall test contracts...");
+  const proc = run("forge", ["build"], process.env, join(UNIVERSAL_PAYWALL, "contracts"));
+  await new Promise<void>((resolve, reject) => {
+    proc.on("exit", (code) =>
+      code === 0 ? resolve() : reject(new Error(`forge build ${code}; install Foundry and retry`))
+    );
+  });
+}
+
+async function buildFacilitator(): Promise<void> {
+  console.log("Building @universal-paywall/facilitator...");
+  const proc = run(
+    "npm",
+    ["run", "--workspace", "@universal-paywall/facilitator", "build"],
+    process.env,
+    UNIVERSAL_PAYWALL
+  );
+  await new Promise<void>((resolve, reject) => {
+    proc.on("exit", (code) =>
+      code === 0 ? resolve() : reject(new Error(`facilitator build ${code}; run npm ci in universal-paywall`))
+    );
+  });
+}
+
 function generateReceiptKey(path: string): void {
   const { privateKey } = generateKeyPairSync("ed25519", {
     privateKeyEncoding: { type: "pkcs8", format: "pem" },
@@ -802,11 +827,17 @@ async function main(): Promise<void> {
   try {
     const useMockMetaMask = process.env.E2E_MOCK_METAMASK === "1";
 
-    // 1. Build the MCP binary (feature set depends on test mode).
+    // 1. Build every generated local dependency. This makes `npm test`
+    // reproducible from a clean checkout instead of relying on untracked
+    // Foundry artifacts or a stale facilitator dist directory.
+    await buildContracts();
+    await buildFacilitator();
+
+    // 2. Build the MCP binary (feature set depends on test mode).
     console.log("Building mnemonic-mcp...");
     await cargoBuildMcp(useMockMetaMask);
 
-    // 2. Start anvil and deploy contracts.
+    // 3. Start anvil and deploy contracts.
     console.log("Starting anvil...");
     await startAnvil();
     await sleep(500);
@@ -815,22 +846,22 @@ async function main(): Promise<void> {
     const deploy = await deployContracts();
     console.log("deploy:", deploy);
 
-    // 3. Start local anchor nodes (real Solana + Arweave local testnets).
+    // 4. Start local anchor nodes (real Solana + Arweave local testnets).
     startLocalAnchors();
     await waitForSolanaValidator();
     await waitForArlocal();
 
-    // 4. Start Universal Paywall session server.
+    // 5. Start Universal Paywall session server.
     console.log("Starting up-session-facilitator...");
     startUniversalPaywall(deploy);
     await waitForPort(UP_PORT);
 
-    // 5. Build the approval UI package and start the browser approval server.
+    // 6. Build the approval UI package and start the browser approval server.
     console.log("Building approval UI...");
     await buildApprovalUi();
     console.log("E2E mock MetaMask:", useMockMetaMask);
 
-    // 6. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
+    // 7. Start Mnemonic MCP (first boot seeds RAG docs, so give it extra time).
     console.log("Starting mnemonic-mcp...");
 
     // Owner identity: generate an Ed25519 keypair. The base58 pubkey is used
