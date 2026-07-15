@@ -331,7 +331,7 @@ async function main(): Promise<void> {
     status: 'passed', chain_id: BASE_SEPOLIA_CHAIN_ID, operation_id: firstPayload.correlation_id,
     settlement_tx: operation.json.receipt?.settlement_tx ?? null,
     solana_tx: solanaTx, arweave_tx: arweaveTx,
-    irys_gateway: new URL(arweaveTx, config.irysUrl).toString(),
+    irys_endpoint_host: new URL(config.irysUrl).host,
     proof: ['canonical_cose_binding', 'wallet_link', 'durable_receipt', 'one_exact_settlement', 'solana_rpc_confirmation', 'duplicate_callback_rejected', 'recall'],
   });
 }
