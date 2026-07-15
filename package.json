@@ -22,6 +22,7 @@
     "viem": "^2.55.1"
   },
   "devDependencies": {
+    "@playwright/test": "^1.61.1",
     "@tenkeylabs/dappwright": "file:../dappwright",
     "@types/node": "^20.0.0",
     "arlocal": "^1.1.66",
