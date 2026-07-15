@@ -958,6 +958,10 @@ async function main(): Promise<void> {
     const approvalParams = new URL(data.approval_url).searchParams;
     const resumeToken = approvalParams.get("resume_token");
     ok(resumeToken, "approval URL must include an expiring resume capability");
+    const invalidResume = await fetch(
+      `http://127.0.0.1:${MCP_PORT}/api/operations/${encodeURIComponent(firstPayload.correlation_id)}?resume_token=invalid`
+    );
+    ok(invalidResume.status === 401, "invalid resume capability must be rejected");
     const statusResponse = await fetch(
       `http://127.0.0.1:${MCP_PORT}/api/operations/${encodeURIComponent(firstPayload.correlation_id)}?resume_token=${encodeURIComponent(resumeToken!)}`
     );
@@ -1023,6 +1027,25 @@ async function main(): Promise<void> {
     });
     ok(payeeBalance >= BigInt(data.amount), `payee balance ${payeeBalance} < ${data.amount}`);
     console.log("payee balance:", payeeBalance.toString());
+
+    // A browser retry after a successful callback must not re-run delivery or
+    // settle the EIP-3009 authorization again. The terminal delivery record
+    // rejects it and the USDC payee balance stays unchanged.
+    const duplicateCallback = await signCallback(firstPayload.correlation_id, coseB64, ownerPubkey);
+    ok(
+      duplicateCallback.status >= 400,
+      `expected duplicate callback rejection, got ${duplicateCallback.status}`
+    );
+    const payeeBalanceAfterDuplicate = await publicClient.readContract({
+      address: deploy.usdc_address,
+      abi: usdcAbi,
+      functionName: "balanceOf",
+      args: [PAYEE],
+    });
+    ok(
+      payeeBalanceAfterDuplicate === payeeBalance,
+      "duplicate callback changed the payee balance"
+    );
 
     // 12. Recall the memory and assert it is returned.
     const recall = await callMcp(jwt, {
