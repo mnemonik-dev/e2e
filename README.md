@@ -67,7 +67,8 @@ The first run compiles `mnemonic-mcp` with `--features local-embed,approval-mock
 10. **Calls `mnemonic_sign_memory`** (participate mode) without payment → receives HTTP `402` + a quote with `approval_url`.
 11. **Opens the `approval_url`** in a Chromium browser:
     - Mock mode injects a fake `window.ethereum` provider.
-    - Real mode loads the MetaMask extension and automates connect + signature popups.
+    - Real mode uses Dappwright to onboard MetaMask, select Account 2, add/select
+      `Anvil Local` (chain ID `31337`), then automate the connect and signature requests.
 12. **The approval page signs** an EIP-3009 `TransferWithAuthorization` and submits it to `/api/settle`, which proxies settlement to the facilitator.
 13. **Retries the same MCP call** with the `X-Payment` header → the payment gate passes.
 14. **Generates an Ed25519 owner keypair**, builds a COSE_Sign1 envelope over the returned canonical CBOR, and POSTs it to `/api/sign-callback`.
@@ -107,7 +108,7 @@ The first run compiles `mnemonic-mcp` with `--features local-embed,approval-mock
 - Rust toolchain with `cargo` (builds `mnemonic-mcp`)
 - Node.js 20+ and `npm`
 - Chromium browser (Playwright installs it automatically with `npx playwright install chromium`)
-- For real MetaMask mode: enough disk space for the MetaMask extension zip (~50 MB)
+- For real MetaMask mode: a prepared MetaMask v13.17.0 extension cache (see below)
 
 ---
 
@@ -143,9 +144,9 @@ E2E PASS: quote → EIP-3009 sign → settle → gate pass → sign-callback →
 
 This loads the real MetaMask Chromium extension via `@tenkeylabs/dappwright`, opens a visible browser window, and automates:
 
-1. The **connect** prompt (`wallet.approve()`).
-2. The **network/switch** prompt (pre-configured by adding `anvil` chain 31337 ahead of time).
-3. The **signature** prompt (`wallet.sign()`).
+1. The **connect** prompt.
+2. Adding and selecting the dedicated **Anvil Local** network (chain ID `31337`).
+3. The **signature** prompt.
 
 ```bash
 npm run test:real-metamask
@@ -157,19 +158,9 @@ This mode requires the MetaMask extension cache. See the next section.
 
 ## MetaMask extension cache
 
-The real-extension test needs MetaMask v13.17.0. Dappwright can download it automatically on first run, but the downloader sometimes hangs in restricted network environments. Preparing the cache manually is more reliable and fully reproducible.
+The real-extension test requires a prepared MetaMask v13.17.0 cache. The test loads that cache directly and fails with a clear error if it is absent; it does not download the extension itself.
 
-### Option A: automatic download
-
-Just run the real test:
-
-```bash
-npm run test:real-metamask
-```
-
-Dappwright will download and cache the extension if it is not already present.
-
-### Option B: manual cache (recommended for CI/reproducibility)
+Prepare it once:
 
 ```bash
 cd /Users/syi/src/payments-and-extensions/e2e
@@ -182,7 +173,7 @@ curl -L -o .metamask/metamask-chrome-13.17.0.zip \
 node scripts/prepare-metamask-cache.js
 ```
 
-The cache is written to `/tmp/dappwright/metamask/13_17_0/` and reused across runs. The `.metamask/` directory is gitignored and should **not** be committed.
+The cache is written to your OS temp directory under `dappwright/metamask/13_17_0/` and reused across runs. The `.metamask/` directory is gitignored and should **not** be committed.
 
 ---
 
@@ -193,8 +184,10 @@ A successful run prints these checkpoints:
 ```
 first response: 402 { ... }
 Launching browser for approval_url: http://127.0.0.1:3000/approve?...
-Confirming MetaMask connection...      # real mode only
-Confirming MetaMask signature...       # real mode only
+approve button enabled, clicking...     # real mode only
+[mm] detected connect request UI: ...   # real mode only
+[mm] connect approved                   # real mode only
+[mm] waiting for signature popup...     # real mode only
 Browser approval completed
 retrieved authorization: { ... }
 second response: 200 { ... }
@@ -213,7 +206,7 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 
 | Component | URL / port | Notes |
 |---|---|---|
-| Anvil RPC | `http://127.0.0.1:8545` | chain id `31337` |
+| Anvil RPC | `http://127.0.0.1:8545` | chain ID `31337` (`Anvil Local`) |
 | Facilitator | `http://127.0.0.1:8403` | Universal Paywall session server |
 | MCP | `http://127.0.0.1:3000/mcp` | `PAYMENT_MODE=x402`, serves `/approve` |
 | Solana | `http://127.0.0.1:8899` | `solana-test-validator` |
@@ -228,7 +221,6 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 | Variable | Default | Effect |
 |---|---|---|
 | `E2E_MOCK_METAMASK` | `1` in `npm test` | Use the fake injected provider instead of the real extension. |
-| `TEST_WORKER_INDEX` / `TEST_PARALLEL_INDEX` | `0` in `npm run test:real-metamask` | Dappwright parallel-test indices. |
 
 ---
 
@@ -237,8 +229,8 @@ If any assertion fails, the harness prints `FAIL:` or `E2E ERROR:` and exits wit
 | Symptom | Fix |
 |---|---|
 | `Port already in use` | The harness kills stale processes at startup. If it still fails, run `pkill -x anvil; pkill -x mnemonic-mcp; pkill -x solana-test-validator; pkill -f arlocal; pkill -f session-cli.js` manually. |
-| `No Ethereum wallet detected` | You are running the real mode without the MetaMask extension. Run mock mode (`npm test`) or prepare the extension cache. |
-| `npm run test:real-metamask` hangs on MetaMask download | Prepare the cache manually as described above. |
+| `MetaMask extension cache not found` | Download the pinned extension zip and run `npm run prepare-metamask-cache`. |
+| Real-wallet request timeout | Inspect the temporary-directory `mm-*.html` and `mm-*.png` diagnostics printed by the test; the mock test remains the supported CI gate. |
 | Type errors | Run `npm run typecheck`. The project pins TypeScript 5.x; make sure you are not accidentally using a global `tsc`. |
 | Build warnings for `mnemonic-mcp` | Expected: it is compiled with `--features local-embed` so recall works without an external embedding API key. |
 | Approval page error | Check the screenshot path printed in the logs and the browser console messages. |
