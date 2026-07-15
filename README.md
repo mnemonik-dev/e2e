@@ -191,6 +191,26 @@ EIP-712 domain, a missing `/approve` route, or a relative Solana key path.
 Passing this command is a precondition for the separately approved external
 E2E; it does not settle a payment or expose a wallet authorization.
 
+Once the isolated staging MCP, its OAuth token, relay identity, and a funded
+staging-only Base Sepolia USDC wallet are provisioned, run the actual external
+gate from an approved runner:
+
+```bash
+set -a
+source .env.staging
+set +a
+npm run test:staging
+```
+
+`test:staging` does not use `/api/mock-sign` and does not put the EVM key into
+the page. It injects an EIP-1193 provider whose Node-side bridge signs only
+the exact `TransferWithAuthorization` typed data matching the facilitator's
+binding: payer, Base Sepolia USDC contract, payee, amount, and nonce. The
+runner verifies the durable receipt, one on-chain balance increase, external
+Solana transaction, duplicate-callback rejection, and recall. Its evidence
+record contains only operation and transaction identifiers; it never contains
+the raw EIP-3009 authorization, bearer token, or private key.
+
 ---
 
 ## MetaMask extension cache

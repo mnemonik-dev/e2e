@@ -6,6 +6,7 @@
     "build:ui": "cd ../universal-paywall/packages/approval-ui && npm run build",
     "prepare-metamask-cache": "node scripts/prepare-metamask-cache.js",
     "staging:validate": "E2E_STAGING=1 tsx scripts/validate-staging-config.ts",
+    "test:staging": "E2E_STAGING=1 npm run staging:validate && E2E_STAGING=1 tsx scripts/e2e-exact-staging.ts",
     "test": "E2E_MOCK_METAMASK=1 tsx src/test.ts",
     "test:real-metamask": "tsx src/test.ts",
     "typecheck": "tsc --noEmit"

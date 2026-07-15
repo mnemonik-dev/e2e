@@ -20,10 +20,13 @@ const required = [
   'E2E_STAGING_PAY_TO',
   'E2E_STAGING_FACILITATOR_URL',
   'E2E_STAGING_FACILITATOR_API_KEY',
+  'E2E_STAGING_MCP_URL',
+  'E2E_STAGING_MCP_BEARER_TOKEN',
   'E2E_STAGING_APPROVAL_BASE',
   'E2E_STAGING_SOLANA_RPC_URL',
   'E2E_STAGING_IRYS_URL',
   'E2E_STAGING_SOLANA_KEYPAIR_PATH',
+  'E2E_STAGING_PAYER_PRIVATE_KEY',
 ] as const;
 
 function fail(message: string): never {
@@ -64,6 +67,7 @@ function main(): void {
 
   const evmRpc = externalHttps('E2E_STAGING_EVM_RPC_URL');
   const facilitator = externalHttps('E2E_STAGING_FACILITATOR_URL');
+  const mcp = externalHttps('E2E_STAGING_MCP_URL');
   const approval = externalHttps('E2E_STAGING_APPROVAL_BASE');
   const solana = externalHttps('E2E_STAGING_SOLANA_RPC_URL');
   const irys = externalHttps('E2E_STAGING_IRYS_URL');
@@ -88,6 +92,12 @@ function main(): void {
   if (!approval.pathname.startsWith('/approve')) {
     fail('E2E_STAGING_APPROVAL_BASE must target the MCP /approve route');
   }
+  if (!mcp.pathname.endsWith('/mcp')) {
+    fail('E2E_STAGING_MCP_URL must target the MCP /mcp endpoint');
+  }
+  if (!/^0x[0-9a-fA-F]{64}$/.test(requiredValue('E2E_STAGING_PAYER_PRIVATE_KEY'))) {
+    fail('E2E_STAGING_PAYER_PRIVATE_KEY must be a 32-byte staging-only EVM key');
+  }
   if (!isAbsolute(requiredValue('E2E_STAGING_SOLANA_KEYPAIR_PATH'))) {
     fail('E2E_STAGING_SOLANA_KEYPAIR_PATH must be an absolute secret-manager path');
   }
@@ -98,6 +108,7 @@ function main(): void {
     endpoints: {
       evm_rpc_host: evmRpc.host,
       facilitator_host: facilitator.host,
+      mcp_host: mcp.host,
       approval_host: approval.host,
       solana_rpc_host: solana.host,
       irys_host: irys.host,
