@@ -24,6 +24,7 @@ const required = [
   'E2E_STAGING_SOLANA_RPC_URL',
   'E2E_STAGING_IRYS_URL',
   'E2E_STAGING_SOLANA_KEYPAIR_PATH',
+  'E2E_STAGING_SUBJECT_ED25519_PATH',
   'E2E_STAGING_PAYER_PRIVATE_KEY',
 ] as const;
 
@@ -113,6 +114,9 @@ function main(): void {
   }
   if (!isAbsolute(requiredValue('E2E_STAGING_SOLANA_KEYPAIR_PATH'))) {
     fail('E2E_STAGING_SOLANA_KEYPAIR_PATH must be an absolute secret-manager path');
+  }
+  if (!isAbsolute(requiredValue('E2E_STAGING_SUBJECT_ED25519_PATH'))) {
+    fail('E2E_STAGING_SUBJECT_ED25519_PATH must be an absolute secret-manager path');
   }
   console.log(JSON.stringify({
     status: 'valid',

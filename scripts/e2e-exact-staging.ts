@@ -7,7 +7,7 @@
  * provider whose signing bridge is held by this Node process and accepts only
  * the exact provider-issued payment binding.
  */
-import { writeFileSync } from 'node:fs';
+import { readFileSync, writeFileSync } from 'node:fs';
 import crypto from 'node:crypto';
 import { chromium, type Page } from 'playwright';
 import { createPublicClient, defineChain, http, type Address, type Hex } from 'viem';
@@ -242,7 +242,15 @@ function writeEvidence(evidence: Record<string, unknown>): void {
 async function main(): Promise<void> {
   const config = loadConfig();
   const payer = privateKeyToAccount(config.payerKey);
-  const ownerPrivate = ed25519.utils.randomPrivateKey();
+  // The MCP binds each pending bundle to the authenticated subject and
+  // rejects a sign-callback whose COSE signer differs from the JWT `sub`
+  // (403 pending bundle owner mismatch). The runner therefore signs with
+  // the dedicated staging subject keypair — the same identity the bearer
+  // token was minted for — supplied as a 64-byte solana-keygen JSON path.
+  const subjectPath = required('E2E_STAGING_SUBJECT_ED25519_PATH');
+  const subjectSecret = new Uint8Array(JSON.parse(readFileSync(subjectPath, 'utf8')));
+  ok(subjectSecret.length === 64, 'staging subject keypair must be a 64-byte solana-keygen JSON array');
+  const ownerPrivate = subjectSecret.slice(0, 32);
   const ownerPublic = ed25519.getPublicKey(ownerPrivate);
   const ownerPubkey = bs58.encode(ownerPublic);
   const content = `staging-exact-${crypto.randomUUID()}`;
