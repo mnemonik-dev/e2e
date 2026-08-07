@@ -7,8 +7,8 @@
 
 import { isAbsolute } from 'node:path';
 
-const BASE_SEPOLIA_CHAIN_ID = 84532;
-const BASE_SEPOLIA_USDC = '0x036cbd53842c5426634e7929541ec2318f3dcf7e';
+const ARC_TESTNET_CHAIN_ID = 5042002;
+const ARC_TESTNET_USDC = '0x3600000000000000000000000000000000000000';
 
 const required = [
   'E2E_STAGING_EVM_RPC_URL',
@@ -18,8 +18,6 @@ const required = [
   'E2E_STAGING_USDC_EIP712_NAME',
   'E2E_STAGING_USDC_EIP712_VERSION',
   'E2E_STAGING_PAY_TO',
-  'E2E_STAGING_FACILITATOR_URL',
-  'E2E_STAGING_FACILITATOR_API_KEY',
   'E2E_STAGING_MCP_URL',
   'E2E_STAGING_MCP_BEARER_TOKEN',
   'E2E_STAGING_APPROVAL_BASE',
@@ -29,17 +27,27 @@ const required = [
   'E2E_STAGING_PAYER_PRIVATE_KEY',
 ] as const;
 
+// The staging facilitator is deliberately private behind the MCP (loopback
+// on the VPS; Caddy exposes only the MCP origin). A direct facilitator
+// preflight is therefore optional: when a tailnet/local runner can reach it,
+// set BOTH variables; external runners omit both and the payment flow itself
+// proves facilitator liveness.
+const optionalFacilitator = [
+  'E2E_STAGING_FACILITATOR_URL',
+  'E2E_STAGING_FACILITATOR_API_KEY',
+] as const;
+
 function fail(message: string): never {
   throw new Error(`invalid_staging_configuration: ${message}`);
 }
 
-function requiredValue(name: (typeof required)[number]): string {
+function requiredValue(name: (typeof required)[number] | (typeof optionalFacilitator)[number]): string {
   const value = process.env[name]?.trim();
   if (!value) fail(`missing ${name}`);
   return value;
 }
 
-function externalHttps(name: (typeof required)[number]): URL {
+function externalHttps(name: (typeof required)[number] | (typeof optionalFacilitator)[number]): URL {
   const value = requiredValue(name);
   let url: URL;
   try {
@@ -66,21 +74,26 @@ function main(): void {
   if (missing.length) fail(`missing ${missing.join(', ')}`);
 
   const evmRpc = externalHttps('E2E_STAGING_EVM_RPC_URL');
-  const facilitator = externalHttps('E2E_STAGING_FACILITATOR_URL');
+  const facilitatorUrl = process.env.E2E_STAGING_FACILITATOR_URL?.trim();
+  const facilitatorApiKey = process.env.E2E_STAGING_FACILITATOR_API_KEY?.trim();
+  if (Boolean(facilitatorUrl) !== Boolean(facilitatorApiKey)) {
+    fail('E2E_STAGING_FACILITATOR_URL and E2E_STAGING_FACILITATOR_API_KEY must be set together or omitted together');
+  }
+  const facilitator = facilitatorUrl ? externalHttps('E2E_STAGING_FACILITATOR_URL') : null;
   const mcp = externalHttps('E2E_STAGING_MCP_URL');
   const approval = externalHttps('E2E_STAGING_APPROVAL_BASE');
   const solana = externalHttps('E2E_STAGING_SOLANA_RPC_URL');
   const irys = externalHttps('E2E_STAGING_IRYS_URL');
   const chainId = Number(requiredValue('E2E_STAGING_CHAIN_ID'));
   if (!Number.isSafeInteger(chainId) || chainId <= 0) fail('E2E_STAGING_CHAIN_ID must be a positive integer');
-  if (chainId !== BASE_SEPOLIA_CHAIN_ID) {
-    fail(`E2E_STAGING_CHAIN_ID must be the approved Base Sepolia chain (${BASE_SEPOLIA_CHAIN_ID})`);
+  if (chainId !== ARC_TESTNET_CHAIN_ID) {
+    fail(`E2E_STAGING_CHAIN_ID must be the approved Arc Testnet chain (${ARC_TESTNET_CHAIN_ID})`);
   }
-  if (requiredValue('E2E_STAGING_CHAIN_NAME') !== 'Base Sepolia') {
-    fail('E2E_STAGING_CHAIN_NAME must be Base Sepolia');
+  if (requiredValue('E2E_STAGING_CHAIN_NAME') !== 'Arc Testnet') {
+    fail('E2E_STAGING_CHAIN_NAME must be Arc Testnet');
   }
-  if (evmAddress('E2E_STAGING_USDC_ADDRESS').toLowerCase() !== BASE_SEPOLIA_USDC) {
-    fail('E2E_STAGING_USDC_ADDRESS must be the approved Base Sepolia test USDC contract');
+  if (evmAddress('E2E_STAGING_USDC_ADDRESS').toLowerCase() !== ARC_TESTNET_USDC) {
+    fail('E2E_STAGING_USDC_ADDRESS must be the approved Arc Testnet USDC contract');
   }
   evmAddress('E2E_STAGING_PAY_TO');
   if (requiredValue('E2E_STAGING_USDC_EIP712_NAME') !== 'USDC') {
@@ -107,7 +120,7 @@ function main(): void {
     chain_name: requiredValue('E2E_STAGING_CHAIN_NAME'),
     endpoints: {
       evm_rpc_host: evmRpc.host,
-      facilitator_host: facilitator.host,
+      facilitator_host: facilitator ? facilitator.host : null,
       mcp_host: mcp.host,
       approval_host: approval.host,
       solana_rpc_host: solana.host,

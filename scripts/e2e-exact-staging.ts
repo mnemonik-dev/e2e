@@ -16,7 +16,7 @@ import { ed25519 } from '@noble/curves/ed25519';
 import bs58 from 'bs58';
 import cbor from 'cbor';
 
-const BASE_SEPOLIA_CHAIN_ID = 84532;
+const ARC_TESTNET_CHAIN_ID = 5042002;
 const USDC_BALANCE_OF_ABI = [{
   inputs: [{ name: 'account', type: 'address' }],
   name: 'balanceOf',
@@ -53,7 +53,7 @@ interface StagingConfig {
   evmRpcUrl: string;
   usdcAddress: Address;
   payTo: Address;
-  facilitatorUrl: string;
+  facilitatorUrl: string | null;
   mcpUrl: string;
   mcpOrigin: string;
   mcpBearerToken: string;
@@ -93,8 +93,8 @@ function externalHttps(name: string): URL {
 function loadConfig(): StagingConfig {
   if (process.env.E2E_STAGING !== '1') fail('E2E_STAGING=1 is required');
   const chainId = Number(required('E2E_STAGING_CHAIN_ID'));
-  ok(chainId === BASE_SEPOLIA_CHAIN_ID, 'only Base Sepolia (84532) is allowed');
-  ok(required('E2E_STAGING_CHAIN_NAME') === 'Base Sepolia', 'unexpected chain name');
+  ok(chainId === ARC_TESTNET_CHAIN_ID, 'only Arc Testnet (5042002) is allowed');
+  ok(required('E2E_STAGING_CHAIN_NAME') === 'Arc Testnet', 'unexpected chain name');
   ok(required('E2E_STAGING_USDC_EIP712_NAME') === 'USDC', 'unexpected USDC EIP-712 name');
   ok(required('E2E_STAGING_USDC_EIP712_VERSION') === '2', 'unexpected USDC EIP-712 version');
   const payerKey = required('E2E_STAGING_PAYER_PRIVATE_KEY');
@@ -106,11 +106,20 @@ function loadConfig(): StagingConfig {
   ok(approvalBase.pathname.startsWith('/approve'), 'approval URL must start with /approve');
   ok(mcpUrl.origin === approvalBase.origin, 'MCP and approval UI must be same-origin');
 
+  // The staging facilitator is private behind the MCP; a direct preflight
+  // only runs when a tailnet/local runner supplies both variables.
+  const facilitatorUrl = process.env.E2E_STAGING_FACILITATOR_URL?.trim() || null;
+  const facilitatorApiKey = process.env.E2E_STAGING_FACILITATOR_API_KEY?.trim() || null;
+  ok(
+    Boolean(facilitatorUrl) === Boolean(facilitatorApiKey),
+    'E2E_STAGING_FACILITATOR_URL and E2E_STAGING_FACILITATOR_API_KEY must be set together or omitted together',
+  );
+
   return {
     evmRpcUrl: externalHttps('E2E_STAGING_EVM_RPC_URL').toString(),
     usdcAddress: required('E2E_STAGING_USDC_ADDRESS') as Address,
     payTo: required('E2E_STAGING_PAY_TO') as Address,
-    facilitatorUrl: externalHttps('E2E_STAGING_FACILITATOR_URL').toString(),
+    facilitatorUrl: facilitatorUrl ? externalHttps('E2E_STAGING_FACILITATOR_URL').toString() : null,
     mcpUrl: mcpUrl.toString(),
     mcpOrigin: mcpUrl.origin,
     mcpBearerToken: required('E2E_STAGING_MCP_BEARER_TOKEN'),
@@ -195,7 +204,7 @@ function assertExpectedTypedData(typedData: any, binding: Binding, payer: Addres
   const message = typedData?.message;
   ok(typedData?.primaryType === 'TransferWithAuthorization', 'approval requested an unexpected typed-data primary type');
   ok(typedData?.domain?.name === 'USDC' && typedData?.domain?.version === '2', 'approval requested an unexpected EIP-712 domain');
-  ok(Number(typedData?.domain?.chainId) === BASE_SEPOLIA_CHAIN_ID, 'approval requested an unexpected chain');
+  ok(Number(typedData?.domain?.chainId) === ARC_TESTNET_CHAIN_ID, 'approval requested an unexpected chain');
   ok(String(typedData?.domain?.verifyingContract).toLowerCase() === binding.asset.toLowerCase(), 'approval requested an unexpected asset');
   ok(String(message?.from).toLowerCase() === payer.toLowerCase(), 'approval requested an unexpected payer');
   ok(String(message?.to).toLowerCase() === binding.pay_to.toLowerCase(), 'approval requested an unexpected payee');
@@ -238,10 +247,12 @@ async function main(): Promise<void> {
   const ownerPubkey = bs58.encode(ownerPublic);
   const content = `staging-exact-${crypto.randomUUID()}`;
 
-  const facilitatorHealth = await fetchJson(new URL('/health', config.facilitatorUrl).toString(), {
-    headers: { 'X-API-Key': required('E2E_STAGING_FACILITATOR_API_KEY') },
-  });
-  ok(facilitatorHealth.status === 200, `facilitator health returned ${facilitatorHealth.status}`);
+  if (config.facilitatorUrl) {
+    const facilitatorHealth = await fetchJson(new URL('/health', config.facilitatorUrl).toString(), {
+      headers: { 'X-API-Key': required('E2E_STAGING_FACILITATOR_API_KEY') },
+    });
+    ok(facilitatorHealth.status === 200, `facilitator health returned ${facilitatorHealth.status}`);
+  }
 
   const first = await callMcp(config, {
     jsonrpc: '2.0', id: 1, method: 'tools/call',
@@ -275,7 +286,9 @@ async function main(): Promise<void> {
   ok(binding.payer_wallet.toLowerCase() === payer.address.toLowerCase(), 'quote payer does not match staging wallet');
 
   const chain = defineChain({
-    id: BASE_SEPOLIA_CHAIN_ID, name: 'Base Sepolia', nativeCurrency: { name: 'Ether', symbol: 'ETH', decimals: 18 },
+    // Arc's native gas token is USDC (18-decimal native representation; the
+    // ERC-20 view at the USDC precompile is 6-decimal).
+    id: ARC_TESTNET_CHAIN_ID, name: 'Arc Testnet', nativeCurrency: { name: 'USDC', symbol: 'USDC', decimals: 18 },
     rpcUrls: { default: { http: [config.evmRpcUrl] } },
   });
   const evm = createPublicClient({ chain, transport: http(config.evmRpcUrl) });
@@ -290,7 +303,7 @@ async function main(): Promise<void> {
       assertExpectedTypedData(typedData, binding, payer.address, config);
       return payer.signTypedData(typedData as any);
     });
-    await page.addInitScript(stagingWalletInitScript(payer.address, BASE_SEPOLIA_CHAIN_ID));
+    await page.addInitScript(stagingWalletInitScript(payer.address, ARC_TESTNET_CHAIN_ID));
     await page.goto(quote.approval_url, { waitUntil: 'networkidle' });
     await page.locator('#approve-btn').click();
     await page.locator('#status.ok').waitFor({ timeout: 45_000 });
@@ -328,7 +341,7 @@ async function main(): Promise<void> {
   ok(typeof recalled === 'string' && JSON.parse(recalled)?.results?.[0]?.content === content, 'recall did not return the staged artifact');
 
   writeEvidence({
-    status: 'passed', chain_id: BASE_SEPOLIA_CHAIN_ID, operation_id: firstPayload.correlation_id,
+    status: 'passed', chain_id: ARC_TESTNET_CHAIN_ID, operation_id: firstPayload.correlation_id,
     settlement_tx: operation.json.receipt?.settlement_tx ?? null,
     solana_tx: solanaTx, arweave_tx: arweaveTx,
     irys_endpoint_host: new URL(config.irysUrl).host,
